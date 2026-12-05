@@ -99,6 +99,16 @@ pub(crate) fn color_alpha(e: &El, theme: &[Rgb], ph: Option<(Rgb, f32)>) -> Opti
     Some((Rgb(c.r, c.g, c.b), (100.0 - opacity).clamp(0.0, 100.0)))
 }
 
+/// `c` with the one colour transform `name` (`tint`, `lumMod`, …, without the `a:` prefix) at
+/// `val` (thousandths of a percent), resolved as [`color_alpha`] resolves it, so a writer can
+/// tell the colour this reader will draw.
+pub(crate) fn transformed(c: Rgb, name: &str, val: u32) -> Rgb {
+    let v = i32::try_from(val.min(1_000_000)).unwrap_or(1_000_000);
+    let Some(t) = craft_drawingml::color::ColorTransform::from_xml(name, Some(v)) else { return c };
+    let c = craft_drawingml::color::apply(craft_drawingml::color::Rgba::rgb(c.0, c.1, c.2), &[t]);
+    Rgb(c.r, c.g, c.b)
+}
+
 /// Fill element `e` (`a:solidFill`, `a:gradFill`; a pattern as its foreground colour) as a
 /// shape's fill; `None` for no fill, picture and group fills. `ph` as in [`color_alpha`].
 pub(crate) fn fill(e: &El, theme: &[Rgb], ph: Option<(Rgb, f32)>) -> Option<Fill> {
