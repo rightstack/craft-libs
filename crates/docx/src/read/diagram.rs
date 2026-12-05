@@ -184,7 +184,7 @@ fn shape(sp: &El, xf: Xf, b: [f64; 4], theme: &[Rgb], fit: f32, image: &mut dyn 
                     segs.push(PathSeg::Close);
                 }
                 let fill = if closed { fill } else { None };
-                out.push(GraphicItem::Path { segs, fill, stroke, stroke_width });
+                out.push(GraphicItem::Path { segs, fill, stroke, stroke_width, gradient: None });
             }
             Geo::Poly(..) => {}
         }

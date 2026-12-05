@@ -57,9 +57,23 @@ pub(in crate::text) fn chart_xml(spec: &ChartSpec, w: f32, h: f32, accents: &[Rg
         ChartType::Pie => ("circle", "circle"),
         ChartType::Doughnut => ("ring", "circle"),
         ChartType::Scatter => ("scatter", "scatter"),
+        // The kinds the lily chart model adds, as the nearest ODF chart class: ODF has no pie of
+        // pie, waterfall, funnel or combo chart, so those are written as the chart they are drawn
+        // from (a pie, stacked bars, columns).
+        ChartType::ColumnPercent | ChartType::BarPercent | ChartType::Waterfall | ChartType::Funnel | ChartType::Combo => ("bar", "bar"),
+        ChartType::LineStacked | ChartType::LinePercent => ("line", "line"),
+        ChartType::AreaStacked | ChartType::AreaPercent => ("area", "area"),
+        ChartType::PieOfPie | ChartType::BarOfPie => ("circle", "circle"),
+        ChartType::ScatterLines | ChartType::ScatterSmooth => ("scatter", "scatter"),
+        ChartType::Radar | ChartType::RadarMarkers => ("radar", "radar"),
+        ChartType::RadarFilled => ("filled-radar", "filled-radar"),
+        ChartType::Bubble => ("bubble", "bubble"),
     };
-    let vertical = matches!(spec.kind, ChartType::Bar | ChartType::BarStacked);
-    let stacked = matches!(spec.kind, ChartType::ColumnStacked | ChartType::BarStacked);
+    let vertical = matches!(spec.kind, ChartType::Bar | ChartType::BarStacked | ChartType::BarPercent | ChartType::Funnel);
+    let stacked = matches!(
+        spec.kind,
+        ChartType::ColumnStacked | ChartType::BarStacked | ChartType::AreaStacked | ChartType::LineStacked | ChartType::Waterfall | ChartType::Funnel
+    );
     let labels = if spec.data_labels { " chart:data-label-number=\"value\"" } else { " chart:data-label-number=\"none\"" };
     let n = spec.series.iter().map(|s| s.values.len()).max().unwrap_or(0).max(spec.categories.len());
     // Scatter charts are points without lines.
