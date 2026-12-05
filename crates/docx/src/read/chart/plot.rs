@@ -1,14 +1,15 @@
-use super::canvas::{Rect, clip_text, fill, point_segments, rect_segs, runs, seg, stroke, text, text_angle, text_at, text_w, widest, wrap};
-use super::format::format_value;
-use super::model::{DataLabel, Grouping, Kind, LabelPos, Series, Symbol};
-use super::parse::category_text;
-use super::polar::{draw_data_labels, label_of};
-use super::{
-    AXIS, Chart, El, GAP, GRID, GraphicItem, LINE, LINE_W, MAX_LABEL, MAX_TICKS, PAD, PathSeg, Rgb, ShapeKind, TextAlign, fill_colour, measure,
+use super::canvas::{
+    End, Rect, circle_segs, clip_text, curves, dashes, fill, rect_segs, round_end_segs, runs, seg, stroke, text_at, text_in, text_w, widest, wrap,
 };
-
-/// Line width of the stroked marker symbols (x, plus, star), points.
-const MARKER_STROKE: f32 = 1.5;
+use super::format::format_value;
+use super::labels::{BarSpot, bar_label, draw_data_labels, label_size, on_fill};
+use super::model::{Axis, DataLabel, Grouping, Kind, LabelPos, Marker, Series};
+use super::parse::category_text;
+use super::polar::label_of;
+use super::{
+    AXIS, Chart, El, GAP, GRID, GraphicItem, LINE, MAX_LABEL, MAX_TICKS, PathSeg, Rgb, ShapeKind, TEXT, TextAlign, fill_colour, halo, measure,
+    restyle,
+};
 
 pub(super) fn label(s: &str) -> String {
     s.chars().take(MAX_LABEL).collect()
@@ -45,23 +46,47 @@ impl Scale {
     }
 }
 
+/// [`scale`] with an automatic step.
+#[cfg(test)]
+pub(super) fn nice_scale(dlo: f64, dhi: f64, zero: bool, min: Option<f64>, max: Option<f64>) -> Scale {
+    scale(dlo, dhi, zero, min, max, None)
+}
+
 /// A scale for data `dlo..dhi` (zero included when `zero`), as Excel and Word pick it: an end
 /// away from zero sits 5% of the data span beyond the data (an end at zero stays there), rounded
 /// out to a step of 1, 2, 2.5, 5 or 10 times a power of ten (about seven steps). `min`/`max`
-/// from the file replace the ends.
-pub(super) fn nice_scale(dlo: f64, dhi: f64, zero: bool, min: Option<f64>, max: Option<f64>) -> Scale {
+/// from the file replace the ends (one set on the wrong side of the other end is met by the
+/// data span), and its major unit (`unit`, `c:majorUnit`) replaces the step, made a whole
+/// multiple larger when it would give more than [`MAX_TICKS`] ticks.
+pub(super) fn scale(dlo: f64, dhi: f64, zero: bool, min: Option<f64>, max: Option<f64>, unit: Option<f64>) -> Scale {
     let (dlo, dhi) = if dhi > dlo { (dlo, dhi) } else { (dlo, dlo + 1.0) };
     let span = dhi - dlo;
     // With zero, the ends reach it: all-negative data still starts its bars at zero.
     let (ends_lo, ends_hi) = if zero { (dlo.min(0.0), dhi.max(0.0)) } else { (dlo, dhi) };
-    let lo = min.unwrap_or(if ends_lo < 0.0 { ends_lo - 0.05 * span } else { ends_lo });
-    let hi = max.unwrap_or(if ends_hi > 0.0 { ends_hi + 0.05 * span } else { ends_hi });
+    let mut lo = min.unwrap_or(if ends_lo < 0.0 { ends_lo - 0.05 * span } else { ends_lo });
+    let mut hi = max.unwrap_or(if ends_hi > 0.0 { ends_hi + 0.05 * span } else { ends_hi });
+    let unit = unit.filter(|u| u.is_finite() && *u > 0.0);
+    if hi <= lo {
+        if max.is_none() {
+            hi = lo + unit.unwrap_or(span).max(span);
+        } else if min.is_none() {
+            lo = hi - unit.unwrap_or(span).max(span);
+        }
+    }
     if !(hi > lo && hi.is_finite() && lo.is_finite()) {
         return Scale { lo: 0.0, hi: 1.0, step: 0.2 };
     }
     let raw = (hi - lo) / 7.5;
     let mag = 10f64.powf(raw.log10().floor());
-    let step = [1.0, 2.0, 2.5, 5.0, 10.0].iter().map(|m| m * mag).find(|s| *s >= raw).unwrap_or(10.0 * mag);
+    let auto = [1.0, 2.0, 2.5, 5.0, 10.0].iter().map(|m| m * mag).find(|s| *s >= raw).unwrap_or(10.0 * mag);
+    // Rounding the ends out can add a step at each end: leave room for both.
+    let most = MAX_TICKS.saturating_sub(2).max(1) as f64;
+    let step = match unit {
+        Some(u) if (hi - lo) / u > most => Some(u * ((hi - lo) / u / most).ceil()),
+        other => other,
+    }
+    .filter(|s| s.is_finite() && *s > 0.0)
+    .unwrap_or(auto);
     let lo_r = if min.is_some() { lo } else { ((lo / step) + 1e-9).floor() * step };
     let hi_r = if max.is_some() { hi } else { ((hi / step) - 1e-9).ceil() * step };
     if !(step.is_finite() && step > 0.0 && lo_r.is_finite() && hi_r.is_finite() && hi_r > lo_r) {
@@ -126,32 +151,19 @@ pub(super) struct Axes {
 }
 
 impl Axes {
-    /// The value scale of `c` and, for scatter and bubble charts, its x scale, with their ticks and
-    /// tick texts.
     pub(super) fn of(c: &Chart) -> Axes {
-        Axes::fitting(c, &[], 0.0, 0.0)
-    }
-
-    /// [`Axes::of`], with automatic axis ends widened so that `bubbles` fit whole in a plot
-    /// `w` x `h` points ([`fit_scale`] says when they may not), as Word widens them (measured: x 1..3 with sizes 1, 4 and 16 at
-    /// 432 x 252 gets 0..3.5, and data 1..10 with the largest bubble at the top gets y -2..12).
-    fn fitting(c: &Chart, bubbles: &[Bubble], w: f32, h: f32) -> Axes {
         let (dlo, dhi) = extent(c);
         let (vmin, vmax) = if c.grouping == Grouping::Percent { (Some(0.0), Some(1.0)) } else { (c.val.min, c.val.max) };
-        // Lines, scatters and bubbles don't need zero for a narrow range: 1000..1050 stays on its
-        // own scale, on both axes of a bubble chart too (Word). Otherwise Word's bubble charts
-        // take zero on both axes, and for a single value too (x = 3 gets 0..3.5).
-        let bubble = c.kind == Kind::Bubble;
-        let zero_for = |lo: f64, hi: f64| (bubble && lo == hi) || !narrow(lo, hi);
-        let zero = !(c.kind == Kind::Line || c.kind.xy()) || zero_for(dlo, dhi);
-        let radius = |b: &Bubble| f64::from(b.d) / 2.0;
-        let ys: Vec<(f64, f64)> = bubbles.iter().map(|b| (b.y, radius(b))).collect();
-        let vs = fit_scale((dlo, dhi), zero, (vmin, vmax), &ys, f64::from(h));
+        // Lines and scatters don't need zero for a narrow range (1000..1050 stays on its own scale).
+        let zero = !matches!(c.kind, Kind::Line | Kind::Scatter | Kind::Bubble) || !narrow(dlo, dhi);
+        let vs = scale(dlo, dhi, zero, vmin, vmax, c.val.step);
         let vticks = vs.ticks().into_iter().map(|t| (t, format_value(t, &c.val_fmt, vs.step))).collect();
-        let xs = c.kind.xy().then(|| {
+        let xs = xy(c).then(|| {
             let (xl, xh) = x_extent(c);
-            let xs: Vec<(f64, f64)> = bubbles.iter().map(|b| (b.x, radius(b))).collect();
-            fit_scale((xl, xh), bubble && zero_for(xl, xh), (c.cat.min, c.cat.max), &xs, f64::from(w))
+            // Room left of the first points, so they don't sit on the value axis: the low end
+            // goes 5% of the span below the data (not below zero) before it's rounded down.
+            let xl = if c.cat.min.is_none() && xl > 0.0 && xh > xl { (xl - 0.05 * (xh - xl)).max(0.0) } else { xl };
+            scale(xl, xh, false, c.cat.min, c.cat.max, c.cat.step)
         });
         // Scatter x values show in the axis's own format, else their cache's (dates included).
         let xfmt = c.cat.fmt.clone().or_else(|| c.series.iter().find_map(|s| s.x_fmt.clone())).unwrap_or_else(|| "General".to_string());
@@ -160,49 +172,9 @@ impl Axes {
     }
 }
 
-/// [`nice_scale`] for data `dlo..dhi`, widened so that discs (centre in axis units, radius in
-/// points) fit whole on an axis `len` points long: first the least room that fits them at the
-/// data's own span, then, while one still sticks out of the rounded scale, room at that scale's
-/// span, for a bounded number of rounds each. Discs nearly as large as the axis may still stick
-/// out after them, and the drawing cuts them (what Word does there isn't recorded). An end the
-/// file fixes (`min`, `max`) stays put; the drawing cuts what crosses it.
-fn fit_scale((dlo, dhi): (f64, f64), zero: bool, (min, max): (Option<f64>, Option<f64>), discs: &[(f64, f64)], len: f64) -> Scale {
-    const ROUNDS: usize = 8;
-    let plain = nice_scale(dlo, dhi, zero, min, max);
-    if discs.is_empty() || !(len.is_finite() && len > 0.0) {
-        return plain;
-    }
-    // The ends every disc needs when the axis spans `span` units.
-    let room = |span: f64| {
-        let k = span / len;
-        discs.iter().fold((dlo, dhi), |(lo, hi), (v, r)| (lo.min(v - r * k), hi.max(v + r * k)))
-    };
-    let finite = |(l, h): (f64, f64)| l.is_finite() && h.is_finite();
-    let (mut lo, mut hi) = (dlo, dhi);
-    for _ in 0..ROUNDS {
-        let next = room(hi - lo);
-        if !finite(next) {
-            return plain;
-        }
-        (lo, hi) = next;
-    }
-    let mut s = nice_scale(lo, hi, zero, min, max);
-    for _ in 0..ROUNDS {
-        let (l, h) = room(s.hi - s.lo);
-        if !finite((l, h)) || ((min.is_some() || l >= s.lo) && (max.is_some() || h <= s.hi)) {
-            break;
-        }
-        (lo, hi) = (lo.min(l), hi.max(h));
-        s = nice_scale(lo, hi, zero, min, max);
-    }
-    s
-}
-
 /// The room around the plot for axis labels, and the category labels as they'll be drawn.
 struct Margins {
     left: f32,
-    /// Part of `left` taken by the rotated category-axis title (bars): the labels start after it.
-    title: f32,
     top: f32,
     bottom: f32,
     /// Category labels in lines (none for scatter charts or a deleted category axis).
@@ -212,227 +184,359 @@ struct Margins {
 }
 
 /// The margins the axis labels need around the plot in `area`. Category labels under a column
-/// chart wrap to the band; labels that still don't fit show every k-th category. Hidden tick
-/// labels take no room; an axis title adds one line on its side.
+/// chart wrap to the band; labels that still don't fit show every k-th category.
 fn axis_margins(c: &Chart, ax: &Axes, area: Rect) -> Margins {
-    let fs = c.text_size;
-    let lh = fs * LINE;
-    let scatter = c.kind.xy();
-    let (cat_on, val_on) = (!c.cat.deleted, !c.val.deleted);
-    let (cat_labels, val_labels) = (cat_on && c.cat.labels, val_on && c.val.labels);
-    let title = title_left(c, cat_on, val_on, area.w);
+    let (fs, vfs) = (c.cat_fs(), c.val_fs());
+    let (lh, vlh) = (fs * LINE, vfs * LINE);
+    let scatter = xy(c);
+    let (cat_on, val_on) = (c.cat.labelled(), c.val.labelled());
+    // Value tick marks reaching out of the plot push the value labels out by as much.
+    let tick_out = val_tick_out(c);
     let left = if c.horizontal {
-        if cat_labels { widest(&c.cats, fs).min(area.w * 0.4) + GAP } else { 0.0 }
-    } else if val_labels {
-        ax.vticks.iter().map(|(_, s)| text_w(s, fs)).fold(0.0, f32::max) + GAP
+        if cat_on { widest(&c.cats, fs).min(area.w * 0.4) + GAP } else { 0.0 }
+    } else if val_on {
+        ax.vticks.iter().map(|(_, s)| text_w(s, vfs)).fold(0.0, f32::max) + GAP + tick_out
     } else {
-        0.0
-    } + title;
+        // No labels: only the tick marks, if any, need room.
+        tick_out
+    };
     let band_w = (area.w - left).max(1.0) / c.n as f32;
-    let wrapped: Vec<Vec<String>> = if cat_labels && !scatter {
-        let width = if c.horizontal { left - title - GAP } else { band_w };
+    let slanted = slants(c);
+    let wrapped: Vec<Vec<String>> = if cat_on && !scatter && slanted {
+        // Slanted labels stay on one line, cut to what the room under the plot can take.
+        let longest = area.h * SLANT_SHARE / slant_sin(c).max(0.1);
+        c.cats.iter().map(|s| vec![clip_text(s, longest, fs)]).collect()
+    } else if cat_on && !scatter {
+        let width = if c.horizontal { left - GAP } else { band_w };
         c.cats.iter().map(|s| wrap(s, width, fs)).collect()
     } else {
         Vec::new()
     };
     let widest_line = wrapped.iter().flatten().map(|s| text_w(s, fs)).fold(0.0, f32::max);
-    let skip = ((widest_line / band_w).ceil() as usize).max(1);
+    // Slanted labels need a line's height across the slant between them; level ones their width.
+    let pitch = if slanted { lh / slant_sin(c).max(0.1) } else { widest_line };
+    let skip = ((pitch / band_w).ceil() as usize).max(1);
     let label_lines = wrapped.iter().map(Vec::len).max().unwrap_or(1) as f32;
-    let bottom = (if cat_labels && !c.horizontal {
-        if scatter { lh + GAP } else { label_lines * lh + GAP }
-    } else if c.horizontal && val_labels {
-        lh + GAP
+    let bottom = if cat_on && !c.horizontal && slanted {
+        let (sin, cos) = (slant_sin(c), slant_cos(c));
+        (widest_line + 4.0) * sin + lh * cos + cat_gap(c) + GAP / 2.0
+    } else if cat_on && !c.horizontal {
+        // Down from the axis line by the category gap, a little room under them.
+        let rows = if scatter { 1.0 } else { label_lines };
+        rows * lh + cat_gap(c) + GAP / 2.0
+    } else if c.horizontal && val_on {
+        vlh + GAP + tick_out
+    } else if c.horizontal {
+        tick_out
     } else {
-        0.0
-    }) + title_bottom(c, cat_on, val_on, lh);
-    let top = if !c.horizontal && val_labels { lh / 2.0 } else { 0.0 };
-    Margins { left, title, top, bottom, wrapped, skip }
+        cat_tick_out(c)
+    };
+    let top = if !c.horizontal && val_on { vlh / 2.0 } else { 0.0 };
+    Margins { left, top, bottom, wrapped, skip }
 }
 
-/// Room for the vertical axis title on the plot's left: one line when the axis that sits there
-/// (the value axis for columns, the category axis for bars) has a title.
-/// A horizontal title (`rot="0"`) gets a strip as wide as its wrapped lines, at most a quarter of
-/// `area_w`, so the plot keeps its room.
-fn title_left(c: &Chart, cat_on: bool, val_on: bool, area_w: f32) -> f32 {
-    let side = if c.horizontal { cat_on && c.cat.title.is_some() } else { val_on && c.val.title.is_some() };
-    if !side {
-        return 0.0;
-    }
-    match flat_title_lines(c, area_w) {
-        Some(lines) => widest(&lines, c.text_size).min((area_w * 0.25).max(0.0)) + GAP,
-        None => c.text_size * LINE,
-    }
+/// The layout of a bar, column, line, area or scatter chart in `area`: its scales, the room
+/// for axis labels and the plot rectangle between the axes (the value axis at its left or
+/// bottom edge, the category axis at its bottom or left edge).
+pub(super) struct PlotFrame {
+    ax: Axes,
+    m: Margins,
+    pub(super) plot: Rect,
 }
 
-/// The wrapped lines of the left axis's title when the file keeps it horizontal (`rot="0"`).
-fn flat_title_lines(c: &Chart, area_w: f32) -> Option<Vec<String>> {
-    let left = if c.horizontal { &c.cat } else { &c.val };
-    let r = left.title_rot?.rem_euclid(360.0);
-    // Only near-zero rotations fit the horizontal strip; non-finite rotations do not.
-    if !r.is_finite() || (1.0..=359.0).contains(&r) {
+/// [`PlotFrame`] of `c` in `area`; `None` when there's no category or no room for a plot.
+pub(super) fn plot_frame(c: &Chart, area: Rect) -> Option<PlotFrame> {
+    if c.n == 0 {
         return None;
     }
-    let width = if area_w.is_finite() { (area_w * 0.18).max(1.0) } else { 1.0 };
-    left.title.as_ref().map(|t| wrap(t, width, c.text_size))
-}
-
-/// Room for the horizontal axis title under the plot: one line when the axis that sits there
-/// (the category axis for columns, the value axis for bars) has a title.
-fn title_bottom(c: &Chart, cat_on: bool, val_on: bool, lh: f32) -> f32 {
-    let side = if c.horizontal { val_on && c.val.title.is_some() } else { cat_on && c.cat.title.is_some() };
-    if side { lh } else { 0.0 }
-}
-
-/// A bar, column, line, area, scatter or bubble chart in `area`: gridlines, series, axes, then labels.
-pub(super) fn cartesian(out: &mut Vec<GraphicItem>, c: &Chart, area: Rect) {
-    if c.n == 0 {
-        return;
-    }
-    let inner = |m: &Margins| Rect { x: area.x + m.left, y: area.y + m.top, w: area.w - m.left, h: area.h - m.top - m.bottom };
-    let bubbles = if c.kind == Kind::Bubble { bubble_list(c, area) } else { Vec::new() };
     let mut ax = Axes::of(c);
-    let mut m = axis_margins(c, &ax, area);
-    // Room for the bubbles at this plot's size, then the margins the new tick labels need, until
-    // the plot keeps its size (a few rounds; what still crosses the plot's edge is cut).
-    let mut fitted = (0.0, 0.0);
-    for _ in 0..if bubbles.is_empty() { 0 } else { 4 } {
-        let p = inner(&m);
-        if (p.w, p.h) == fitted {
-            break;
+    let mut area = area;
+    // A combo chart: the primary value axis spans its own series' groups, and its secondary
+    // axis's labels take room at the right.
+    if c.combo {
+        (ax.vs, ax.vticks) = combo_scale(&combo_views(c, false), &c.val);
+        let second = combo_views(c, true);
+        if let Some(a2) = c.val2.as_ref().filter(|a| a.labelled() && !second.is_empty()) {
+            let (_, ticks) = combo_scale(&second, a2);
+            let right = ticks.iter().map(|(_, s)| text_w(s, c.val_fs())).fold(0.0, f32::max) + GAP + 2.0;
+            area.w = (area.w - right).max(1.0);
         }
-        fitted = (p.w, p.h);
-        ax = Axes::fitting(c, &bubbles, p.w, p.h);
-        m = axis_margins(c, &ax, area);
     }
-    let plot = inner(&m);
-    if plot.w < 1.0 || plot.h < 1.0 {
-        return;
-    }
+    let m = axis_margins(c, &ax, area);
+    let plot = Rect { x: area.x + m.left, y: area.y + m.top, w: area.w - m.left, h: area.h - m.top - m.bottom };
+    (plot.w >= 1.0 && plot.h >= 1.0).then_some(PlotFrame { ax, m, plot })
+}
+
+/// A bar, column, line, area or scatter chart in `area`: gridlines, series, axes, then labels.
+pub(super) fn cartesian(out: &mut Vec<GraphicItem>, c: &Chart, area: Rect) {
+    let Some(PlotFrame { ax, m, plot }) = plot_frame(c, area) else { return };
     let g = Frame { plot, horiz: c.horizontal, n: c.n, vs: ax.vs, xs: ax.xs, mid: c.val.mid };
-    if c.val.grid {
-        draw_grid(out, &g, &ax.vticks);
+    if let Some((color, alpha)) = c.plot_fill {
+        shade(out, plot, color, alpha);
     }
-    if c.cat.grid {
-        draw_cat_grid(out, &g, &ax.xticks, c.kind);
+    if c.val.grid {
+        draw_grid(out, &g, &ax.vticks, &c.val);
     }
     let mut labels = Vec::new();
-    match c.kind {
-        Kind::Bar => bars(out, c, &g, &mut labels),
-        Kind::Line => lines(out, c, &g, &mut labels),
-        Kind::Area => areas(out, c, &g, &mut labels),
-        Kind::Scatter => draw_scatter(out, c, &g, &mut labels),
-        Kind::Bubble => draw_bubbles(out, c, &g, &bubbles, &mut labels),
-        Kind::Pie | Kind::Doughnut | Kind::Radar => {}
-    }
-    draw_axes(out, c, &g);
-    draw_data_labels(out, &labels, c.text_size, g.horiz && c.kind == Kind::Bar);
-    if !c.val.deleted && c.val.labels {
-        let room = title_left(c, !c.cat.deleted, true, area.w);
-        draw_value_labels(out, c, &g, &ax.vticks, Rect { x: area.x + room, w: m.left - room, ..area });
-    }
-    if !c.cat.deleted && c.cat.labels {
-        draw_category_labels(out, c, &g, &ax.xticks, &m, area);
-    }
-    draw_axis_titles(out, c, &g, area);
-}
-
-/// The axis titles, one line: the title of the vertical axis (the value axis for columns, the
-/// category axis for bars) is turned 90° on the plot's left; the horizontal axis's title sits
-/// under the plot.
-fn draw_axis_titles(out: &mut Vec<GraphicItem>, c: &Chart, g: &Frame, area: Rect) {
-    let lh = c.text_size * LINE;
-    // The axis drawn along the plot's left (the value axis for columns, the category axis for
-    // bars) gets its title rotated there; the other axis's title sits under the plot.
-    let (left, bottom) = if c.horizontal { (&c.cat, &c.val) } else { (&c.val, &c.cat) };
-    // Word turns the vertical axis's title counter-clockwise (reading upwards) unless the file
-    // turns it the other way or keeps it horizontal (`rot="0"`, wrapped in its own strip); any
-    // other rotation would not fit the strip and is read as counter-clockwise.
-    let up = if left.title_rot.is_some_and(|r| (r.rem_euclid(360.0) - 90.0).abs() < 1.0) { 90.0 } else { -90.0 };
-    if !left.deleted
-        && let Some(lines) = flat_title_lines(c, area.w)
-    {
-        let strip = (g.plot.x - area.x - GAP).max(1.0);
-        let top = g.plot.y + g.plot.h / 2.0 - lines.len() as f32 * lh / 2.0;
-        for (k, l) in lines.iter().enumerate() {
-            let l = clip_text(l, strip, c.text_size);
-            text_angle(out, Rect { x: area.x, y: top + k as f32 * lh, w: strip, h: lh }, &l, c.text_size, TextAlign::Center, false, 0.0);
+    // Where in `out` the bars went (their shapes are surfaces for the point labels).
+    let mut bar_runs: Vec<(usize, usize)> = Vec::new();
+    // A combo chart's secondary scale and ticks, for its right axis.
+    let mut right_axis: Option<(Frame, Vec<(f64, String)>)> = None;
+    if c.combo {
+        for second in [false, true] {
+            let views = combo_views(c, second);
+            if views.is_empty() {
+                continue;
+            }
+            let (vs, ticks) = if second { combo_scale(&views, c.val2.as_ref().unwrap_or(&c.val)) } else { (ax.vs, ax.vticks.clone()) };
+            let gv = Frame { plot, horiz: false, n: c.n, vs, xs: None, mid: c.val.mid };
+            let mut area_runs: Vec<(usize, usize)> = Vec::new();
+            let mut has_bars = false;
+            for v in &views {
+                match v.kind {
+                    Kind::Area => {
+                        let from = out.len();
+                        areas(out, v, &gv, &mut labels);
+                        area_runs.push((from, out.len()));
+                    }
+                    Kind::Bar => {
+                        let from = out.len();
+                        bars(out, v, &gv, &mut labels);
+                        bar_runs.push((from, out.len()));
+                        has_bars = true;
+                    }
+                    _ => lines(out, v, &gv, &mut labels),
+                }
+            }
+            // An area's top edge in front of the columns (its fill stays behind them), so the line
+            // runs unbroken across them. The edge is moved: hidden where it was, drawn again last.
+            if has_bars {
+                let mut edges = Vec::new();
+                for &(a, b) in &area_runs {
+                    for it in out.get_mut(a..b).unwrap_or_default() {
+                        if matches!(it, GraphicItem::Path { fill: None, stroke: Some(_), .. }) {
+                            edges.push(it.clone());
+                            if let GraphicItem::Path { stroke, .. } = it {
+                                *stroke = None;
+                            }
+                        }
+                    }
+                }
+                out.extend(edges);
+            }
+            if second {
+                right_axis = Some((gv, ticks));
+            }
         }
-    } else if !left.deleted
-        && let Some(t) = &left.title
-    {
-        let t = clip_text(t, g.plot.h, c.text_size);
-        text_angle(out, Rect { x: area.x, y: g.plot.y, w: lh, h: g.plot.h }, &t, c.text_size, TextAlign::Center, false, up);
+    } else {
+        match c.kind {
+            Kind::Bar => {
+                let from = out.len();
+                bars(out, c, &g, &mut labels);
+                bar_runs.push((from, out.len()));
+            }
+            Kind::Line => lines(out, c, &g, &mut labels),
+            Kind::Area => areas(out, c, &g, &mut labels),
+            Kind::Scatter => draw_scatter(out, c, &g, &mut labels),
+            Kind::Bubble => bubbles(out, c, &g, &mut labels),
+            Kind::Pie | Kind::Doughnut | Kind::Radar | Kind::OfPie => {}
+        }
     }
-    if !bottom.deleted
-        && let Some(t) = &bottom.title
-    {
-        let t = clip_text(t, g.plot.w, c.text_size);
-        text_angle(out, Rect { x: g.plot.x, y: area.bottom() - lh, w: g.plot.w, h: lh }, &t, c.text_size, TextAlign::Center, false, 0.0);
+    draw_axes(out, c, &g, &ax.vticks, &ax.xticks);
+    if let (Some((gv, ticks)), Some(a2)) = (&right_axis, c.val2.as_ref()) {
+        right_value_axis(out, c, gv, ticks, a2, area);
+    }
+    let axis_labels_from = out.len();
+    if c.val.labelled() {
+        draw_value_labels(out, c, &g, &ax.vticks, Rect { w: m.left, ..area });
+        restyle(out.get_mut(axis_labels_from..).unwrap_or_default(), &c.val.look);
+    }
+    let cat_labels_from = out.len();
+    if c.cat.labelled() {
+        draw_category_labels(out, c, &g, &ax.xticks, &m, area);
+        restyle(out.get_mut(cat_labels_from..).unwrap_or_default(), &c.cat.look);
+    }
+    if !g.horiz {
+        clear_category_labels(out, axis_labels_from, cat_labels_from);
+    }
+    // Data labels last: across the plot between the axes (from the value axis to the far edge),
+    // down to the category axis and up into the room above the plot, clear of the axis labels.
+    let obstacles: Vec<Rect> = out
+        .get(axis_labels_from..)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|it| if let GraphicItem::Text { rect, .. } = it { Some(Rect { x: rect[0], y: rect[1], w: rect[2], h: rect[3] }) } else { None })
+        .collect();
+    let (top, bottom) = if g.horiz { (plot.y, plot.bottom()) } else { (area.y, plot.bottom()) };
+    let bounds = Rect { x: plot.x, y: top, w: plot.w, h: (bottom - top).max(0.0) };
+    // The bars, for a point label on one (a combo's line or area label) to read on it.
+    let surfaces: Vec<(Rect, Rgb)> = bar_runs
+        .iter()
+        .flat_map(|&(a, b)| out.get(a..b).unwrap_or_default().iter())
+        .filter_map(|it| match it {
+            GraphicItem::Path { segs, fill: Some(f), gradient: None, .. } => seg_box(segs).map(|r| (r, *f)),
+            _ => None,
+        })
+        .collect();
+    let data_from = out.len();
+    draw_data_labels(out, labels, c.data_fs(), c.label_dark(), bounds, &obstacles, &surfaces);
+    restyle(out.get_mut(data_from..).unwrap_or_default(), &c.data_look);
+    if c.halo {
+        halo(out, data_from);
     }
 }
 
-/// Major gridlines at the value ticks.
-fn draw_grid(out: &mut Vec<GraphicItem>, g: &Frame, ticks: &[(f64, String)]) {
+/// Width of a gridline, points.
+const GRID_W: f32 = 0.75;
+
+/// Major gridlines at the value ticks, solid or dashed (dashes 4 and gaps 3 line widths long,
+/// the `dash` preset of ECMA-376 §20.1.10.48, drawn as separate pieces of the path).
+fn draw_grid(out: &mut Vec<GraphicItem>, g: &Frame, ticks: &[(f64, String)], ax: &Axis) {
     let plot = g.plot;
+    let (color, w) = (ax.grid_color.unwrap_or(GRID), ax.grid_w.unwrap_or(GRID_W));
+    // Dash lengths follow the line width; a hairline still gets visible dashes.
+    let dw = w.max(GRID_W);
     for (t, _) in ticks {
         let p = g.val(*t);
-        let segs = if g.horiz { seg(p, plot.y, p, plot.bottom()) } else { seg(plot.x, p, plot.right(), p) };
-        stroke(out, segs, GRID, 0.75);
+        let (x0, y0, x1, y1) = if g.horiz { (p, plot.y, p, plot.bottom()) } else { (plot.x, p, plot.right(), p) };
+        let segs = if ax.grid_dash { dashes(x0, y0, x1, y1, 4.0 * dw, 3.0 * dw) } else { seg(x0, y0, x1, y1) };
+        stroke(out, segs, color, w);
     }
 }
 
-/// Gridlines along the category axis: across the plot at each category's centre (where line and
-/// area points sit, on the tick marks when the axis crosses "midCat"), at the x ticks of a
-/// scatter chart.
-fn draw_cat_grid(out: &mut Vec<GraphicItem>, g: &Frame, xticks: &[(f64, String)], kind: Kind) {
-    let plot = g.plot;
-    // Scatter and bubble charts put their x gridlines on the numeric x axis' ticks.
-    if kind.xy() {
-        for (t, _) in xticks {
-            let p = g.scat_x(*t);
-            stroke(out, seg(p, plot.y, p, plot.bottom()), GRID, 0.75);
+/// Length of a major tick mark, points.
+const TICK: f32 = 4.0;
+
+/// How far the value axis's tick marks reach out of the plot, points (0 when the axis isn't shown).
+/// The category labels (items from `cats` on) moved down together, by as little as needed, off
+/// any value tick label (items `vals..cats`) one of them would still cover.
+fn clear_category_labels(out: &mut [GraphicItem], vals: usize, cats: usize) {
+    let boxes = |items: &[GraphicItem]| -> Vec<[f32; 4]> {
+        items.iter().filter_map(|it| if let GraphicItem::Text { rect, .. } = it { Some(*rect) } else { None }).collect()
+    };
+    let (Some(v), Some(k)) = (out.get(vals..cats), out.get(cats..)) else { return };
+    let (ticks, labels) = (boxes(v), boxes(k));
+    let hit = |a: &[f32; 4], b: &[f32; 4]| a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3];
+    let dy = labels.iter().flat_map(|l| ticks.iter().filter(move |t| hit(l, t)).map(move |t| t[1] + t[3] - l[1])).fold(0.0f32, f32::max);
+    if dy > 0.0 && dy.is_finite() {
+        for it in out.iter_mut().skip(cats) {
+            if let GraphicItem::Text { rect, .. } = it {
+                rect[1] += dy;
+            }
         }
-        return;
-    }
-    for i in 0..g.n {
-        let segs = if g.horiz {
-            let p = g.band_start(i) + g.band() / 2.0;
-            seg(plot.x, p, plot.right(), p)
-        } else {
-            // Bars stay in their bands; only line and area points move onto the ticks.
-            let p = if matches!(kind, Kind::Line | Kind::Area) { g.cat_x(i) } else { g.band_start(i) + g.band() / 2.0 };
-            seg(p, plot.y, p, plot.bottom())
-        };
-        stroke(out, segs, GRID, 0.75);
     }
 }
 
-/// The category axis line, the plot area's outline and the value axis line, as the file shows them.
-fn draw_axes(out: &mut Vec<GraphicItem>, c: &Chart, g: &Frame) {
+/// How far below the category axis line the category labels start: clear of the value axis's
+/// lowest tick label, which is centred on that line (half its height and 3 pt), and at least 6 pt.
+fn cat_gap(c: &Chart) -> f32 {
+    (c.val_fs() * LINE / 2.0 + 3.0).max(6.0).max(cat_tick_out(c) + GAP / 2.0)
+}
+
+/// How far the category axis's tick marks reach out of the plot, points.
+fn cat_tick_out(c: &Chart) -> f32 {
+    if c.cat.deleted { 0.0 } else { c.cat.ticks.reach(TICK).0 }
+}
+
+/// Most of the chart's height slanted category labels take.
+const SLANT_SHARE: f32 = 0.4;
+
+/// Whether the category labels are drawn slanted: a column, line or area chart (labels under the
+/// plot, one per category) whose category axis turns its text.
+fn slants(c: &Chart) -> bool {
+    c.cat.slant > 0.0 && !c.horizontal && matches!(c.kind, Kind::Bar | Kind::Line | Kind::Area)
+}
+
+fn slant_sin(c: &Chart) -> f32 {
+    c.cat.slant.to_radians().sin()
+}
+
+fn slant_cos(c: &Chart) -> f32 {
+    c.cat.slant.to_radians().cos()
+}
+
+fn val_tick_out(c: &Chart) -> f32 {
+    if c.val.deleted { 0.0 } else { c.val.ticks.reach(TICK).0 }
+}
+
+/// The category axis line, the plot area's outline and the value axis line with its major tick
+/// marks at `ticks`, in the colours and widths the file gives them.
+fn draw_axes(out: &mut Vec<GraphicItem>, c: &Chart, g: &Frame, ticks: &[(f64, String)], xticks: &[(f64, String)]) {
     let plot = g.plot;
+    let pen = |a: &Axis| (a.line_color.unwrap_or(AXIS), a.line_w.unwrap_or(0.75));
     if !c.cat.deleted && c.cat.line {
         let segs = if g.horiz { seg(plot.x, plot.y, plot.x, plot.bottom()) } else { seg(plot.x, plot.bottom(), plot.right(), plot.bottom()) };
-        stroke(out, segs, AXIS, 0.75);
+        let (color, w) = pen(&c.cat);
+        stroke(out, segs, color, w);
+    }
+    // Category tick marks: between the bands, or on the points (`midCat`); a scatter chart's x
+    // axis at its ticks. Out of the plot is below a horizontal axis, left of a vertical one.
+    let (reach_out, reach_in) = if c.cat.deleted { (0.0, 0.0) } else { c.cat.ticks.reach(TICK) };
+    if reach_out + reach_in > 0.0 {
+        let at: Vec<f32> = if xy(c) {
+            xticks.iter().map(|(t, _)| g.scat_x(*t)).collect()
+        } else if g.mid && !g.horiz {
+            (0..g.n).map(|i| g.cat_x(i)).collect()
+        } else {
+            (0..=g.n).map(|i| if g.horiz { plot.bottom() - i as f32 * g.band() } else { plot.x + i as f32 * g.band() }).collect()
+        };
+        let mut segs = Vec::with_capacity(2 * at.len());
+        for p in at {
+            let (x0, y0, x1, y1) =
+                if g.horiz { (plot.x - reach_out, p, plot.x + reach_in, p) } else { (p, plot.bottom() - reach_in, p, plot.bottom() + reach_out) };
+            segs.push(PathSeg::Move(x0, y0));
+            segs.push(PathSeg::Line(x1, y1));
+        }
+        let (color, w) = pen(&c.cat);
+        stroke(out, segs, color, w);
     }
     if let Some(color) = c.plot_border {
         stroke(out, rect_segs(plot.x, plot.y, plot.right(), plot.bottom()), color, 0.75);
     }
-    if !c.val.deleted && c.val.line {
+    if c.val.deleted {
+        return;
+    }
+    let (color, w) = pen(&c.val);
+    if c.val.line {
         let segs = if g.horiz { seg(plot.x, plot.bottom(), plot.right(), plot.bottom()) } else { seg(plot.x, plot.y, plot.x, plot.bottom()) };
-        stroke(out, segs, AXIS, 0.75);
+        stroke(out, segs, color, w);
+    }
+    // Tick marks across the value axis: out of the plot is left of a vertical axis, below a
+    // horizontal one. Drawn even when the axis line isn't, as the file asks for them.
+    let (reach_out, reach_in) = c.val.ticks.reach(TICK);
+    if reach_out + reach_in > 0.0 {
+        let mut segs = Vec::with_capacity(2 * ticks.len());
+        for (t, _) in ticks {
+            let p = g.val(*t);
+            let (x0, y0, x1, y1) =
+                if g.horiz { (p, plot.bottom() - reach_in, p, plot.bottom() + reach_out) } else { (plot.x - reach_out, p, plot.x + reach_in, p) };
+            segs.push(PathSeg::Move(x0, y0));
+            segs.push(PathSeg::Line(x1, y1));
+        }
+        stroke(out, segs, color, w);
     }
 }
 
 /// Value tick labels: under the plot for bars, else right-aligned in `margin` (the area's left
-/// margin).
+/// margin), beyond the tick marks.
 fn draw_value_labels(out: &mut Vec<GraphicItem>, c: &Chart, g: &Frame, ticks: &[(f64, String)], margin: Rect) {
-    let (fs, lh) = (c.text_size, c.text_size * LINE);
+    let (fs, lh) = (c.val_fs(), c.val_fs() * LINE);
+    let tick_out = val_tick_out(c);
+    let color = c.val.text_color.unwrap_or(TEXT);
     for (t, s) in ticks {
         let p = g.val(*t);
         if g.horiz {
-            text_at(out, p, g.plot.bottom() + GAP / 2.0, s, fs);
+            text_at(out, p, g.plot.bottom() + GAP / 2.0 + tick_out, s, fs, color);
         } else {
-            text(out, Rect { x: margin.x, y: p - lh / 2.0, w: margin.w - GAP, h: lh }, s, fs, TextAlign::Right, false);
+            text_in(
+                out,
+                Rect { x: margin.x, y: p - lh / 2.0, w: (margin.w - GAP - tick_out).max(0.0), h: lh },
+                s,
+                fs,
+                TextAlign::Right,
+                false,
+                color,
+            );
         }
     }
 }
@@ -440,25 +544,50 @@ fn draw_value_labels(out: &mut Vec<GraphicItem>, c: &Chart, g: &Frame, ticks: &[
 /// Category labels: scatter x ticks under the plot, bar labels in the left margin, column
 /// labels under their bands (every `m.skip`-th).
 fn draw_category_labels(out: &mut Vec<GraphicItem>, c: &Chart, g: &Frame, xticks: &[(f64, String)], m: &Margins, area: Rect) {
-    let (fs, lh) = (c.text_size, c.text_size * LINE);
+    let (fs, lh) = (c.cat_fs(), c.cat_fs() * LINE);
+    let color = c.cat.text_color.unwrap_or(TEXT);
     let plot = g.plot;
-    if c.kind.xy() {
+    if slants(c) {
+        // Each label slanted up to the right, its end under its band's centre (its point with
+        // `midCat`), its top at the category gap.
+        let band = g.band();
+        let (sin, cos) = (slant_sin(c), slant_cos(c));
+        for (i, lines) in m.wrapped.iter().enumerate().filter(|(i, _)| i % m.skip == 0) {
+            let Some(s) = lines.first() else { continue };
+            let cx = if c.kind == Kind::Bar { g.band_start(i) + band / 2.0 } else { g.cat_x(i) };
+            let w = text_w(s, fs) + 4.0;
+            // The centre of the turned box: its right end at `cx`, its highest corner at the gap.
+            let (mx, my) = (cx - w * cos / 2.0, plot.bottom() + cat_gap(c) + (w * sin + lh * cos) / 2.0);
+            out.push(GraphicItem::Text {
+                rect: [mx - w / 2.0, my - lh / 2.0, w, lh],
+                text: s.clone(),
+                size: fs,
+                color,
+                bold: false,
+                align: TextAlign::Right,
+                font: None,
+                angle: -c.cat.slant,
+            });
+        }
+    } else if xy(c) {
         for (t, s) in xticks {
-            text_at(out, g.scat_x(*t), plot.bottom() + GAP / 2.0, s, fs);
+            text_at(out, g.scat_x(*t), plot.bottom() + cat_gap(c), s, fs, color);
         }
     } else if g.horiz {
         for (i, lines) in m.wrapped.iter().enumerate() {
             let top = g.band_start(i) + g.band() / 2.0 - lines.len() as f32 * lh / 2.0;
             for (k, s) in lines.iter().enumerate() {
-                text(out, Rect { x: area.x + m.title, y: top + k as f32 * lh, w: m.left - m.title - GAP, h: lh }, s, fs, TextAlign::Right, false);
+                text_in(out, Rect { x: area.x, y: top + k as f32 * lh, w: m.left - GAP, h: lh }, s, fs, TextAlign::Right, false, color);
             }
         }
     } else {
         let band = g.band();
         for (i, lines) in m.wrapped.iter().enumerate().filter(|(i, _)| i % m.skip == 0) {
+            // Under its point (on the tick mark with `midCat`); a column always sits in its band.
+            let cx = if c.kind == Kind::Bar { g.band_start(i) + band / 2.0 } else { g.cat_x(i) };
             for (k, s) in lines.iter().enumerate() {
-                let y = plot.bottom() + GAP / 2.0 + k as f32 * lh;
-                text(out, Rect { x: g.cat_x(i) - band / 2.0, y, w: band, h: lh }, s, fs, TextAlign::Center, false);
+                let y = plot.bottom() + cat_gap(c) + k as f32 * lh;
+                text_in(out, Rect { x: cx - band / 2.0, y, w: band, h: lh }, s, fs, TextAlign::Center, false, color);
             }
         }
     }
@@ -510,6 +639,7 @@ fn x_extent(c: &Chart) -> (f64, f64) {
 
 fn bars(out: &mut Vec<GraphicItem>, c: &Chart, g: &Frame, labels: &mut Vec<DataLabel>) {
     let stacked = c.stacked();
+    let helper = c.series.iter().any(|s| s.hidden);
     let slots = if stacked { 1 } else { c.series.len().max(1) };
     let ov = if stacked { 0.0 } else { c.overlap };
     let ns = slots as f32;
@@ -518,6 +648,19 @@ fn bars(out: &mut Vec<GraphicItem>, c: &Chart, g: &Frame, labels: &mut Vec<DataL
     let group = thick * (ns - (ns - 1.0) * ov);
     let mut pos = vec![0.0f64; g.n];
     let mut neg = vec![0.0f64; g.n];
+    // Stacked bars round only the outer end of each stack: the last series with a positive value
+    // (the top of the positive stack) and the last with a negative one, per category.
+    let outer = |i: usize, positive: bool| {
+        c.series.iter().enumerate().filter(|(_, s)| has_values(s)).rev().find_map(|(j, s)| match s.values.get(i).copied().flatten() {
+            Some(v) if (positive && v > 0.0) || (!positive && v < 0.0) => Some(j),
+            _ => None,
+        })
+    };
+    let (outer_pos, outer_neg): (Vec<Option<usize>>, Vec<Option<usize>>) = if stacked && c.series.iter().any(|s| s.rounded) {
+        (0..g.n).map(|i| (outer(i, true), outer(i, false))).unzip()
+    } else {
+        (Vec::new(), Vec::new())
+    };
     for (j, s) in c.series.iter().enumerate().filter(|(_, s)| has_values(s)) {
         let slot = if stacked { 0 } else { j };
         let slot = (if g.horiz { slots.saturating_sub(1 + slot) } else { slot }) as f32;
@@ -539,25 +682,42 @@ fn bars(out: &mut Vec<GraphicItem>, c: &Chart, g: &Frame, labels: &mut Vec<DataL
             let a = g.band_start(i) + (band - group) / 2.0 + slot * thick * (1.0 - ov);
             let (p0, p1) = (g.val(v0), g.val(v1));
             let (p0, p1) = (p0.min(p1), p0.max(p1));
-            let segs = if g.horiz { rect_segs(p0, a, p1, a + thick) } else { rect_segs(a, p0, a + thick, p1) };
-            if !s.no_fill {
-                fill(out, segs.clone(), c.point_colour(j, i));
-            }
-            // An explicit outline shows without a fill too, in the point's own line colour or the
-            // series' (a varied accent only when neither sets one).
-            if let (true, true, Some(w)) = (s.line, s.no_fill, s.line_w) {
-                stroke(out, segs, s.outlines.get(i).copied().flatten().unwrap_or_else(|| c.point_colour(j, i)), w);
-            }
-            if let Some(text) = label_of(s, i) {
-                let mid = a + thick / 2.0;
-                let (x, y) = match (g.horiz, stacked) {
-                    (true, true) => ((p0 + p1) / 2.0, mid),
-                    (false, true) => (mid, (p0 + p1) / 2.0),
-                    // Beyond the bar's end: right of a positive bar, above a positive column.
-                    (true, false) => (if v >= 0.0 { p1 } else { p0 }, mid),
-                    (false, false) => (mid, if v >= 0.0 { p0 } else { p1 }),
+            let (x0, y0, x1, y1) = if g.horiz { (p0, a, p1, a + thick) } else { (a, p0, a + thick, p1) };
+            // Rounded bars: the value end's corners, a quarter of the thickness and at most 4 pt;
+            // the axis side stays square. In a stack only the outermost segment is rounded.
+            let round_here = s.rounded
+                && (!stacked
+                    || if v >= 0.0 { outer_pos.get(i).copied().flatten() == Some(j) } else { outer_neg.get(i).copied().flatten() == Some(j) });
+            let segs = if round_here {
+                let end = match (g.horiz, v >= 0.0) {
+                    (false, true) => End::Top,
+                    (false, false) => End::Bottom,
+                    (true, true) => End::Right,
+                    (true, false) => End::Left,
                 };
-                labels.push(DataLabel { x, y, text, inside: stacked, pos: LabelPos::Above, off: 0.0 });
+                round_end_segs(x0, y0, x1, y1, (thick * 0.25).min(4.0), end)
+            } else {
+                rect_segs(x0, y0, x1, y1)
+            };
+            // A helper series (a waterfall's base) only lifts the bars on it.
+            if s.hidden {
+                continue;
+            }
+            fill(out, segs, c.point_colour(j, i));
+            if let Some(text) = label_of(s, i) {
+                // Bars floating on a helper series (a waterfall's steps, a funnel's stages) are
+                // one bar each: centred when the label fits, else past the bar's end (a stacked
+                // segment's label is left out instead).
+                let floating = stacked && helper;
+                let spot = BarSpot {
+                    bar: Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 },
+                    horiz: g.horiz,
+                    positive: v >= 0.0,
+                    stacked: stacked && !floating,
+                    fill: c.point_colour(j, i),
+                };
+                let pos = if floating { s.label_pos.or(Some(LabelPos::Centre)) } else { s.label_pos };
+                labels.extend(bar_label(text, &spot, c.label_dark(), pos, c.data_fs()));
             }
         }
     }
@@ -587,195 +747,140 @@ fn lines(out: &mut Vec<GraphicItem>, c: &Chart, g: &Frame, labels: &mut Vec<Data
             .collect();
         for (i, p) in pts.iter().enumerate() {
             if let (Some((x, y)), Some(text)) = (p, label_of(s, i)) {
-                labels.push(DataLabel {
-                    x: *x,
-                    y: *y,
-                    text,
-                    inside: false,
-                    pos: s.label_pos.unwrap_or(LabelPos::Right),
-                    off: marker_half(s, c.draws_markers(j)) + 2.0,
-                });
+                labels.push(DataLabel::Point { x: *x, y: *y, text, cat: i, pos: s.label_pos, series: Some(c.series_colour(j)) });
             }
         }
-        if s.line {
-            series_line(out, c, j, &pts);
-        }
-        if c.draws_markers(j) {
-            markers(out, &pts, |i| c.marker_colour(j, i), s);
+        stroke(out, path_of(s, &pts), c.series_colour(j), s.line_w);
+        if let Some(m) = s.marker {
+            markers(out, &pts, m, c.series_colour(j));
         }
     }
 }
 
-/// Series `j`'s line through `pts`: one path in the series colour, or, when the chart varies
-/// colours by point or a point has its own line colour ([`Chart::segmented`]), one piece per
-/// point (straight, or a piece of the smooth curve) in the line colour of the point it ends at.
-fn series_line(out: &mut Vec<GraphicItem>, c: &Chart, j: usize, pts: &[Option<(f32, f32)>]) {
-    let Some(s) = c.series.get(j) else { return };
-    let w = s.line_w.unwrap_or(LINE_W);
-    if c.segmented(j) && s.smooth {
-        for (to, piece) in smooth_pieces(pts) {
-            stroke(out, piece, c.line_colour(j, to), w);
-        }
-    } else if c.segmented(j) {
-        point_segments(out, pts, false, |i| c.line_colour(j, i), w);
-    } else {
-        stroke(out, curve(pts.iter().copied(), s.smooth), c.series_colour(j), w);
+/// A series' line through `pts`: straight pieces, or a smooth curve when the series asks.
+fn path_of(s: &Series, pts: &[Option<(f32, f32)>]) -> Vec<PathSeg> {
+    if s.smooth { curves(pts.iter().copied()) } else { runs(pts.iter().copied()) }
+}
+
+/// A marker on each point: the marker's own fill, else `color`.
+fn markers(out: &mut Vec<GraphicItem>, pts: &[Option<(f32, f32)>], m: Marker, color: Rgb) {
+    let kind = if m.square { ShapeKind::Rectangle } else { ShapeKind::Ellipse };
+    let d = m.size;
+    for (x, y) in pts.iter().flatten() {
+        let rect = [x - d / 2.0, y - d / 2.0, d, d];
+        out.push(GraphicItem::Shape { rect, kind, fill: Some(m.fill.unwrap_or(color)), stroke: None, stroke_width: 0.0, alpha: 1.0 });
     }
 }
 
-/// Half a series' marker size, points; zero when it draws no markers.
-fn marker_half(s: &Series, drawn: bool) -> f32 {
-    if drawn { s.marker_size.filter(|v| v.is_finite()).unwrap_or(6.0).clamp(2.0, 72.0) / 2.0 } else { 0.0 }
-}
-
-/// A series' point markers in the series' symbol and size, for lines and scatter charts; point
-/// `i`'s marker is filled or stroked in `colour(i)`. Missing points have none.
-fn markers(out: &mut Vec<GraphicItem>, pts: &[Option<(f32, f32)>], colour: impl Fn(usize) -> Rgb, s: &Series) {
-    const MARKER: f32 = 6.0;
-    let size = s.marker_size.filter(|v| v.is_finite()).unwrap_or(MARKER).clamp(2.0, 72.0);
-    let h = size / 2.0;
-    let shape = |out: &mut Vec<GraphicItem>, rect: [f32; 4], kind: ShapeKind, colour: Rgb| {
-        out.push(GraphicItem::Shape { rect, kind, fill: Some(colour), stroke: None, stroke_width: 0.0, alpha: 1.0 });
-    };
-    // Stroked symbols (x, plus, star) of one colour in a row share a path.
-    let mut strokes: Vec<PathSeg> = Vec::new();
-    let mut stroke_colour = None;
-    for (i, (x, y)) in pts.iter().enumerate().filter_map(|(i, p)| p.map(|p| (i, p))) {
-        let colour = colour(i);
-        match s.symbol {
-            Symbol::Circle => shape(out, [x - h, y - h, size, size], ShapeKind::Ellipse, colour),
-            Symbol::Square => shape(out, [x - h, y - h, size, size], ShapeKind::Rectangle, colour),
-            Symbol::Dot => shape(out, [x - h / 2.0, y - h / 2.0, h, h], ShapeKind::Ellipse, colour),
-            Symbol::Dash => shape(out, [x - h, y - size / 6.0, size, size / 3.0], ShapeKind::Rectangle, colour),
-            Symbol::Diamond => fill(
-                out,
-                vec![PathSeg::Move(x, y - h), PathSeg::Line(x + h, y), PathSeg::Line(x, y + h), PathSeg::Line(x - h, y), PathSeg::Close],
-                colour,
-            ),
-            Symbol::Triangle => {
-                fill(out, vec![PathSeg::Move(x, y - h), PathSeg::Line(x + h, y + h), PathSeg::Line(x - h, y + h), PathSeg::Close], colour)
-            }
-            Symbol::X | Symbol::Plus | Symbol::Star => {
-                if let Some(prev) = stroke_colour.filter(|c| *c != colour) {
-                    stroke(out, std::mem::take(&mut strokes), prev, MARKER_STROKE);
-                }
-                stroke_colour = Some(colour);
-                if s.symbol != Symbol::Plus {
-                    strokes.extend(seg(x - h, y - h, x + h, y + h));
-                    strokes.extend(seg(x - h, y + h, x + h, y - h));
-                }
-                if s.symbol != Symbol::X {
-                    strokes.extend(seg(x - h, y, x + h, y));
-                    strokes.extend(seg(x, y - h, x, y + h));
-                }
-            }
-        }
-    }
-    if let Some(c) = stroke_colour {
-        stroke(out, strokes, c, MARKER_STROKE);
-    }
-}
-
-/// A polyline through `pts`, a smooth curve (Catmull-Rom pieces) when `smooth` and there are at
-/// least three points in a row; gaps (`None`) end a run.
-fn curve(pts: impl Iterator<Item = Option<(f32, f32)>>, smooth: bool) -> Vec<PathSeg> {
-    if !smooth {
-        return runs(pts);
-    }
-    let pts: Vec<Option<(f32, f32)>> = pts.collect();
-    let mut segs = Vec::new();
-    let mut i = 0;
-    while i < pts.len() {
-        let Some(first) = pts[i] else {
-            i += 1;
-            continue;
-        };
-        // Collect one run of points.
-        let mut run = vec![first];
-        while let Some(p) = pts.get(i + 1).copied().flatten() {
-            run.push(p);
-            i += 1;
-        }
-        i += 1;
-        if run.len() < 3 {
-            segs.extend(runs(run.into_iter().map(Some)));
-            continue;
-        }
-        segs.push(PathSeg::Move(run[0].0, run[0].1));
-        segs.extend((0..run.len() - 1).map(|k| catmull_rom(&run, k)));
-    }
-    segs
-}
-
-/// The piece of a smooth curve through `run` from point `k` to point `k + 1`: Catmull-Rom, the
-/// tangent at a point running from the point before it to the point after it (ends mirror their
-/// own tangent).
-fn catmull_rom(run: &[(f32, f32)], k: usize) -> PathSeg {
-    let p0 = run[k.max(1) - 1];
-    let p1 = run[k];
-    let p2 = run[k + 1];
-    let p3 = run.get(k + 2).copied().unwrap_or(p2);
-    let c1 = (p1.0 + (p2.0 - p0.0) / 6.0, p1.1 + (p2.1 - p0.1) / 6.0);
-    let c2 = (p2.0 - (p3.0 - p1.0) / 6.0, p2.1 - (p3.1 - p1.1) / 6.0);
-    PathSeg::Cubic(c1.0, c1.1, c2.0, c2.1, p2.0, p2.1)
-}
-
-/// [`curve`] with `smooth` set, cut into one path per piece, each with the index of the point it
-/// ends at, so a series that varies colours by point can draw each piece in its own colour. The
-/// pieces are the same curves the single path draws; a run of two points is a straight segment.
-fn smooth_pieces(pts: &[Option<(f32, f32)>]) -> Vec<(usize, Vec<PathSeg>)> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < pts.len() {
-        if pts[i].is_none() {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while pts.get(i + 1).copied().flatten().is_some() {
-            i += 1;
-        }
-        let run: Vec<(f32, f32)> = pts[start..=i].iter().flatten().copied().collect();
-        for k in 0..run.len() - 1 {
-            let (p1, p2) = (run[k], run[k + 1]);
-            let to = if run.len() >= 3 { catmull_rom(&run, k) } else { PathSeg::Line(p2.0, p2.1) };
-            out.push((start + k + 1, vec![PathSeg::Move(p1.0, p1.1), to]));
-        }
-        i += 1;
-    }
-    out
-}
-
+/// Area series, lower ones first: each filled (with its gradient across the plot when it has
+/// one), then the top edges of those with an outline, over all the fills.
 fn areas(out: &mut Vec<GraphicItem>, c: &Chart, g: &Frame, labels: &mut Vec<DataLabel>) {
     let mut base = vec![0.0f64; g.n];
+    let mut edges = Vec::new();
+    let mut dots = Vec::new();
     for (j, s) in c.series.iter().enumerate().filter(|(_, s)| has_values(s)) {
         let vals = (0..g.n).map(|i| s.values.get(i).copied().flatten().unwrap_or(0.0));
         let top: Vec<f64> = base.iter().zip(vals).map(|(b, v)| b + v).collect();
-        let mut segs = Vec::with_capacity(2 * g.n + 1);
-        for (i, t) in top.iter().enumerate() {
-            let (x, y) = (g.cat_x(i), g.val(*t));
-            segs.push(if i == 0 { PathSeg::Move(x, y) } else { PathSeg::Line(x, y) });
+        let top_pts: Vec<Option<(f32, f32)>> = top.iter().enumerate().map(|(i, t)| Some((g.cat_x(i), g.val(*t)))).collect();
+        // The top edge (a smooth curve when the series asks), then back along the base: the
+        // series below's top edge, drawn the same way, reversed.
+        let line = path_of(s, &top_pts);
+        let mut segs = line.clone();
+        let base_pts = base.iter().enumerate().rev().map(|(i, b)| Some((g.cat_x(i), g.val(*b))));
+        let back = if s.smooth && c.stacked() { curves(base_pts) } else { runs(base_pts) };
+        segs.extend(back.into_iter().map(|p| match p {
+            PathSeg::Move(x, y) => PathSeg::Line(x, y),
+            other => other,
+        }));
+        if let Some((color, w)) = s.edge {
+            edges.push((line, color, w));
         }
-        for (i, b) in base.iter().enumerate().rev() {
-            segs.push(PathSeg::Line(g.cat_x(i), g.val(*b)));
+        if let Some(m) = s.marker {
+            dots.push((top_pts, m, c.series_colour(j)));
         }
         segs.push(PathSeg::Close);
-        if !s.no_fill {
-            fill(out, segs, c.series_colour(j));
+        let color = c.series_colour(j);
+        match s.gradient.as_deref().and_then(|gr| plot_gradient(gr, g.plot)) {
+            // Where a gradient can't be drawn, the plain fill is the colour half way to white.
+            Some(gradient) => {
+                out.push(GraphicItem::Path { segs, fill: Some(half_tint(color)), stroke: None, stroke_width: 0.0, gradient: Some(gradient) })
+            }
+            None => fill(out, segs, color),
         }
-        for (i, (t, b)) in top.iter().zip(&base).enumerate() {
+        for (i, t) in top.iter().enumerate() {
             if let Some(text) = label_of(s, i) {
-                labels.push(DataLabel { x: g.cat_x(i), y: g.val((t + b) / 2.0), text, inside: true, pos: LabelPos::Above, off: 0.0 });
+                labels.push(DataLabel::Point { x: g.cat_x(i), y: g.val(*t), text, cat: i, pos: s.label_pos, series: Some(color) });
             }
         }
         if c.stacked() {
             base = top;
         }
     }
+    for (line, color, w) in edges {
+        stroke(out, line, color, w);
+    }
+    for (pts, m, color) in dots {
+        markers(out, &pts, m, color);
+    }
 }
 
-/// Scatter series as lines, and as small markers when the series asks for them.
+/// `c` blended half way to white: a gradient's stand-in where only a plain fill is drawn.
+fn half_tint(c: Rgb) -> Rgb {
+    tint(c, 0.5)
+}
+
+/// `c` at opacity `a` over white.
+pub(super) fn tint(c: Rgb, a: f32) -> Rgb {
+    let a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 1.0 };
+    let mix = |v: u8| (f32::from(v) * a + 255.0 * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+    Rgb(mix(c.0), mix(c.1), mix(c.2))
+}
+
+/// The plot area's background: `rect` filled with `color` at opacity `alpha`. A translucent fill
+/// is an even gradient (one colour, two stops at that opacity), the item model's way to carry
+/// opacity; its plain fill is the colour at that opacity over white.
+fn shade(out: &mut Vec<GraphicItem>, rect: Rect, color: Rgb, alpha: f32) {
+    use craft_wordmodel::graphic::{GradientStop, LinearGradient};
+    let segs = rect_segs(rect.x, rect.y, rect.right(), rect.bottom());
+    if alpha >= 1.0 || alpha.is_nan() {
+        fill(out, segs, color);
+        return;
+    }
+    let stop = |offset| GradientStop { offset, color, alpha: alpha.max(0.0) };
+    let gradient = LinearGradient { from: [rect.x, rect.y], to: [rect.x, rect.bottom()], stops: vec![stop(0.0), stop(1.0)], radial: false };
+    out.push(GraphicItem::Path { segs, fill: Some(tint(color, alpha)), stroke: None, stroke_width: 0.0, gradient: Some(gradient) });
+}
+
+/// A series' linear gradient laid across the plot rectangle `plot` (in the graphic's points):
+/// along its angle (0 = left to right, 90 = top to bottom; `scaled`, the angle of the plot
+/// squashed to a square), through the plot's centre, spanning the plot; stops at their places
+/// (0..1) with their opacities. So every area fades the same way down to the plot's bottom.
+fn plot_gradient(gr: &craft_wordmodel::fill::Gradient, plot: Rect) -> Option<craft_wordmodel::graphic::LinearGradient> {
+    use craft_wordmodel::fill::GradientKind;
+    use craft_wordmodel::graphic::{GradientStop, LinearGradient};
+    let GradientKind::Linear { angle, scaled } = gr.kind else { return None };
+    let (s, c) = angle.to_radians().sin_cos();
+    let (dx, dy) = if scaled && plot.w > 0.0 && plot.h > 0.0 { (c / plot.w, s / plot.h) } else { (c, s) };
+    let len = dx.hypot(dy);
+    let (dx, dy) = if len > 0.0 && len.is_finite() { (dx / len, dy / len) } else { (1.0, 0.0) };
+    let half = (plot.w * dx.abs() + plot.h * dy.abs()) / 2.0;
+    let (cx, cy) = (plot.x + plot.w / 2.0, plot.y + plot.h / 2.0);
+    let stops: Vec<GradientStop> = gr
+        .stops
+        .iter()
+        .map(|st| GradientStop { offset: (st.pos / 100.0).clamp(0.0, 1.0), color: st.color, alpha: (1.0 - st.transparency / 100.0).clamp(0.0, 1.0) })
+        .collect();
+    (half > 0.0 && half.is_finite() && !stops.is_empty()).then_some(LinearGradient {
+        from: [cx - dx * half, cy - dy * half],
+        to: [cx + dx * half, cy + dy * half],
+        stops,
+        radial: false,
+    })
+}
+
+/// Scatter series as lines, or as small markers when the series has no line.
 fn draw_scatter(out: &mut Vec<GraphicItem>, c: &Chart, g: &Frame, labels: &mut Vec<DataLabel>) {
+    const MARKER: f32 = 6.0;
     for (j, s) in c.series.iter().enumerate() {
         let pts: Vec<Option<(f32, f32)>> =
             s.xs.iter()
@@ -787,267 +892,141 @@ fn draw_scatter(out: &mut Vec<GraphicItem>, c: &Chart, g: &Frame, labels: &mut V
                 .collect();
         for (i, p) in pts.iter().enumerate() {
             if let (Some((x, y)), Some(text)) = (p, label_of(s, i)) {
-                labels.push(DataLabel {
-                    x: *x,
-                    y: *y,
-                    text,
-                    inside: false,
-                    pos: s.label_pos.unwrap_or(LabelPos::Right),
-                    off: marker_half(s, c.draws_markers(j)) + 2.0,
-                });
+                labels.push(DataLabel::Point { x: *x, y: *y - MARKER / 2.0, text, cat: i, pos: s.label_pos, series: None });
             }
         }
         if s.line {
-            series_line(out, c, j, &pts);
-        }
-        if c.draws_markers(j) {
-            markers(out, &pts, |i| c.marker_colour(j, i), s);
-        }
-    }
-}
-
-/// How far inside the chart's edge Word measures a bubble chart's size from, points.
-const BUBBLE_INSET: f32 = 5.0;
-/// How many plot areas a chart's bubbles may cover, all told.
-pub(super) const BUBBLE_COVER: f32 = 256.0;
-/// How many corners a chart's cut bubbles may have, all told.
-const MAX_CUT_CORNERS: usize = 200_000;
-/// Width of a bubble's outline, points: Word draws it this thin whatever the line's `w` (measured
-/// in its PDF export with 1.5 and 3 pt lines).
-const BUBBLE_OUTLINE: f32 = 0.25;
-
-/// A bubble to draw: point `i` of series `j`, centred on (`x`, `y`) in axis units, of size `v`
-/// and `d` points across.
-pub(super) struct Bubble {
-    j: usize,
-    i: usize,
-    x: f64,
-    y: f64,
-    v: f64,
-    d: f32,
-}
-
-/// The bubbles of `c` in drawing order, sized as Word sizes bubbles (measured in Word for
-/// Microsoft 365). The largest size of the chart gets a diameter of `L * 3s / (3s + 1000)`, where
-/// `L` is the short side of the room the title and legend leave (the chart less 5 pt a side when
-/// it has neither, `area` being [`PAD`] inside its edge) and `s` is the `c:bubbleScale`. Other
-/// bubbles scale from the largest by area, or by width with `c:sizeRepresents="w"`. A size of 0
-/// isn't drawn, nor a negative one unless `c:showNegBubbles` is on (then at its magnitude). Points
-/// without a size, an x or a y are skipped, and don't count towards the largest (Word, measured
-/// with a size-64 point missing its x or its y). A series with no `c:bubbleSize` at all sizes every
-/// point 1 (not checked against Word); one whose `c:bubbleSize` has no cached values draws none.
-fn bubble_list(c: &Chart, area: Rect) -> Vec<Bubble> {
-    let Some(opts) = c.bubble else { return Vec::new() };
-    let size = |s: &Series, i: usize| s.sizes.as_ref().map_or(Some(1.0), |v| v.get(i).copied().flatten());
-    let shown = |v: f64| v > 0.0 || (opts.negative && v < 0.0);
-    let mut out = Vec::new();
-    for (j, s) in c.series.iter().enumerate() {
-        for (i, (x, y)) in s.xs.iter().zip(&s.values).enumerate() {
-            if let (Some(x), Some(y), Some(v)) = (*x, *y, size(s, i))
-                && x.is_finite()
-                && y.is_finite()
-                && v.is_finite()
-                && shown(v)
-            {
-                out.push(Bubble { j, i, x, y, v, d: 0.0 });
+            stroke(out, path_of(s, &pts), c.series_colour(j), s.line_w);
+            if let Some(m) = s.marker {
+                markers(out, &pts, m, c.series_colour(j));
             }
-        }
-    }
-    let largest = out.iter().map(|b| b.v.abs()).fold(0.0, f64::max);
-    let side = f64::from((area.w.min(area.h) + 2.0 * (PAD - BUBBLE_INSET)).max(0.0));
-    let d_max = side * 3.0 * opts.scale / (3.0 * opts.scale + 1000.0);
-    if !(largest > 0.0 && largest.is_finite() && d_max > 0.0 && d_max.is_finite()) {
-        return Vec::new();
-    }
-    for b in &mut out {
-        let share = b.v.abs() / largest;
-        b.d = (d_max * if opts.by_width { share } else { share.sqrt() }) as f32;
-    }
-    out.retain(|b| b.d.is_finite() && b.d > 0.0);
-    out
-}
-
-/// Bubble series: a circle per point in [`bubble_list`], centred on its x and y.
-///
-/// Word keeps bubbles inside the plot area: automatic axes leave room for them (see
-/// [`Axes::fitting`]), a bubble crossing an end the file fixes is cut at the plot's edge, and a
-/// point outside a fixed range isn't drawn (all measured in Word's PDF export). A cut bubble is a
-/// path, not an ellipse. Drawing stops once the bubbles cover [`BUBBLE_COVER`] plot areas, which
-/// bounds the overdraw of a hostile file (100,000 points, each up to half the chart's short side),
-/// and bubbles stop being cut after [`MAX_CUT_CORNERS`].
-///
-/// A bubble is outlined when its point or series has a visible line. A negative bubble is drawn
-/// inverted, as Office always does (MS-OI29500 §21.2.2.86, whatever `c:invertIfNegative` says):
-/// white, outlined in its line colour or else black.
-fn draw_bubbles(out: &mut Vec<GraphicItem>, c: &Chart, g: &Frame, bubbles: &[Bubble], labels: &mut Vec<DataLabel>) {
-    let Some(xs) = g.xs else { return };
-    let plot = g.plot;
-    let budget = f64::from(BUBBLE_COVER) * f64::from(plot.w) * f64::from(plot.h);
-    let (mut covered, mut corners) = (0.0, 0);
-    for b in bubbles {
-        if b.x < xs.lo || b.x > xs.hi || b.y < g.vs.lo || b.y > g.vs.hi {
             continue;
         }
-        let Some(s) = c.series.get(b.j) else { continue };
-        let (cx, cy, d) = (g.scat_x(b.x), g.val(b.y), b.d);
-        let line = s.outlines.get(b.i).copied().flatten();
-        // A point's own fill or `a:noFill` wins; else a series with `a:noFill` leaves it hollow.
-        let filled = match s.points.get(b.i) {
-            Some(p) if p.fill.is_some() => true,
-            Some(p) if p.no_fill => false,
-            _ => !s.no_fill,
-        };
-        let (fill, stroke) =
-            if b.v < 0.0 { (Some(Rgb::WHITE), Some(line.unwrap_or(Rgb::BLACK))) } else { (filled.then(|| c.point_colour(b.j, b.i)), line) };
-        // Only a bubble that paints something counts against the budget; an empty one may
-        // still have a label.
-        let paints = fill.is_some() || stroke.is_some();
-        if paints {
-            covered += std::f64::consts::FRAC_PI_4 * f64::from(b.d) * f64::from(b.d);
-            if covered > budget {
-                break;
-            }
-        }
-        let r = d / 2.0;
-        let whole = cx - r >= plot.x && cy - r >= plot.y && cx + r <= plot.right() && cy + r <= plot.bottom();
-        if paints && whole {
-            let stroke_width = if stroke.is_some() { BUBBLE_OUTLINE } else { 0.0 };
-            out.push(GraphicItem::Shape { rect: [cx - r, cy - r, d, d], kind: ShapeKind::Ellipse, fill, stroke, stroke_width, alpha: 1.0 });
-        } else if paints {
-            let ring = circle(cx, cy, r);
-            corners += ring.len();
-            if corners > MAX_CUT_CORNERS {
-                continue;
-            }
-            let cut = clip_polygon(&ring, plot);
-            if cut.len() < 3 {
-                continue;
-            }
-            if let Some(fill) = fill {
-                fill_poly(out, &cut, fill);
-            }
-            if let Some(col) = stroke {
-                super::canvas::stroke(out, clip_ring(&ring, plot), col, BUBBLE_OUTLINE);
-            }
-        }
-        if let Some(mut text) = label_of(s, b.i) {
-            // At the bubble's edge on the side `c:dLblPos` names (right when it names none, as Word
-            // places them), or its centre. For a bubble the plot cuts, the whole label is kept
-            // inside the plot: cut short to the plot's width, and left out when the plot can't
-            // hold a line of it.
-            let pos = s.label_pos.unwrap_or(LabelPos::Right);
-            let (mut x, mut y) = match pos {
-                LabelPos::Above => (cx, cy - r),
-                LabelPos::Below => (cx, cy + r),
-                LabelPos::Left => (cx - r, cy),
-                LabelPos::Right => (cx + r, cy),
-                LabelPos::Center => (cx, cy),
-            };
-            if !whole {
-                // How far the label reaches left, right, up and down from (x, y), as
-                // `draw_data_labels` places it.
-                let (fs, lh) = (c.text_size, c.text_size * LINE);
-                if text_w(&text, fs) + 4.0 > plot.w {
-                    text = clip_text(&text, plot.w - 4.0, fs);
-                }
-                let w = text_w(&text, fs) + 4.0;
-                if lh > plot.h || text.is_empty() || w > plot.w {
-                    continue;
-                }
-                let (l, rt, up, dn) = match pos {
-                    LabelPos::Above => (w / 2.0, w / 2.0, lh, 0.0),
-                    LabelPos::Below => (w / 2.0, w / 2.0, 0.0, lh),
-                    LabelPos::Left => (w, 0.0, lh / 2.0, lh / 2.0),
-                    LabelPos::Right => (0.0, w, lh / 2.0, lh / 2.0),
-                    LabelPos::Center => (w / 2.0, w / 2.0, lh / 2.0, lh / 2.0),
-                };
-                x = x.min(plot.right() - rt).max(plot.x + l);
-                y = y.min(plot.bottom() - dn).max(plot.y + up);
-            }
-            labels.push(DataLabel { x, y, text, inside: false, pos, off: 0.0 });
-        }
+        let m = s.marker.unwrap_or(Marker { size: MARKER, square: false, fill: None });
+        markers(out, &pts, m, c.series_colour(j));
     }
 }
 
-/// A circle as a closed polygon, with enough corners that it strays under 0.1 pt from the circle.
-fn circle(cx: f32, cy: f32, r: f32) -> Vec<(f32, f32)> {
-    let n = ((r.max(0.0).sqrt() * 8.0).ceil() as usize).clamp(8, 256);
-    (0..n)
-        .map(|k| {
-            let t = k as f32 / n as f32 * std::f32::consts::TAU;
-            (cx + r * t.cos(), cy + r * t.sin())
+/// Whether the chart's horizontal axis is a value axis (scatter and bubble charts).
+fn xy(c: &Chart) -> bool {
+    matches!(c.kind, Kind::Scatter | Kind::Bubble)
+}
+
+/// A combo chart's groups on one value axis (`secondary`), each as a chart of its own series:
+/// its areas (stacked on each other), its columns (clustered) and its lines.
+fn combo_views(c: &Chart, secondary: bool) -> Vec<Chart> {
+    [(Kind::Area, Grouping::Stacked), (Kind::Bar, Grouping::Clustered), (Kind::Line, Grouping::Clustered)]
+        .into_iter()
+        .filter_map(|(kind, grouping)| {
+            let series: Vec<Series> = c.series.iter().filter(|s| s.group == kind && s.secondary == secondary).cloned().collect();
+            (!series.is_empty()).then(|| Chart { kind, grouping, series, combo: false, ..c.clone() })
         })
         .collect()
 }
 
-/// The part of the convex polygon `poly` inside `rect` (Sutherland-Hodgman).
-fn clip_polygon(poly: &[(f32, f32)], rect: Rect) -> Vec<(f32, f32)> {
-    // How far a point is inside each edge (negative: outside).
-    let edges: [fn((f32, f32), Rect) -> f32; 4] = [|p, r| p.0 - r.x, |p, r| r.right() - p.0, |p, r| p.1 - r.y, |p, r| r.bottom() - p.1];
-    let mut pts = poly.to_vec();
-    for inside in edges {
-        let Some(&last) = pts.last() else { break };
-        let mut next = Vec::with_capacity(pts.len() + 4);
-        let mut prev = last;
-        for &p in &pts {
-            let (a, b) = (inside(prev, rect), inside(p, rect));
-            if (a >= 0.0) != (b >= 0.0) {
-                let t = a / (a - b);
-                next.push((prev.0 + t * (p.0 - prev.0), prev.1 + t * (p.1 - prev.1)));
-            }
-            if b >= 0.0 {
-                next.push(p);
-            }
-            prev = p;
-        }
-        pts = next;
-    }
-    pts
+/// The value scale and tick texts of a combo chart's axis `ax` over its groups `views`.
+fn combo_scale(views: &[Chart], ax: &Axis) -> (Scale, Vec<(f64, String)>) {
+    let (lo, hi) = views.iter().map(extent).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), (l, h)| (a.min(l), b.max(h)));
+    let (lo, hi) = if lo.is_finite() && hi.is_finite() { (lo, hi) } else { (0.0, 0.0) };
+    let vs = scale(lo, hi, true, ax.min, ax.max, ax.step);
+    let fmt =
+        ax.fmt.clone().or_else(|| views.iter().flat_map(|v| v.series.iter()).find_map(|s| s.fmt.clone())).unwrap_or_else(|| "General".to_string());
+    let ticks = vs.ticks().into_iter().map(|t| (t, format_value(t, &fmt, vs.step))).collect();
+    (vs, ticks)
 }
 
-/// The parts of the closed polygon `ring`'s outline inside `rect`, as open paths.
-fn clip_ring(ring: &[(f32, f32)], rect: Rect) -> Vec<PathSeg> {
-    let mut segs = Vec::new();
-    let mut pen: Option<(f32, f32)> = None;
-    for (k, &p) in ring.iter().enumerate() {
-        let q = ring.get(k + 1).or(ring.first()).copied().unwrap_or(p);
-        let Some((a, b)) = clip_segment(p, q, rect) else {
-            pen = None;
-            continue;
-        };
-        if pen != Some(a) {
-            segs.push(PathSeg::Move(a.0, a.1));
-        }
-        segs.push(PathSeg::Line(b.0, b.1));
-        pen = Some(b);
+/// A combo chart's secondary value axis at the right of the plot: its line (when shown) and its
+/// tick labels, left-aligned beyond it.
+fn right_value_axis(out: &mut Vec<GraphicItem>, c: &Chart, g: &Frame, ticks: &[(f64, String)], ax: &Axis, area: Rect) {
+    let plot = g.plot;
+    if ax.deleted {
+        return;
     }
-    segs
+    if ax.line {
+        stroke(out, seg(plot.right(), plot.y, plot.right(), plot.bottom()), ax.line_color.unwrap_or(AXIS), ax.line_w.unwrap_or(0.75));
+    }
+    if !ax.labels {
+        return;
+    }
+    let (fs, lh) = (c.val_fs(), c.val_fs() * LINE);
+    let w = (area.right() - plot.right() - GAP).max(0.0);
+    let from = out.len();
+    for (t, s) in ticks {
+        let p = g.val(*t);
+        text_in(out, Rect { x: plot.right() + GAP, y: p - lh / 2.0, w, h: lh }, s, fs, TextAlign::Left, false, ax.text_color.unwrap_or(TEXT));
+    }
+    restyle(out.get_mut(from..).unwrap_or_default(), &c.val.look);
 }
 
-/// The part of the segment `p`..`q` inside `rect` (Liang-Barsky), if any.
-fn clip_segment(p: (f32, f32), q: (f32, f32), rect: Rect) -> Option<((f32, f32), (f32, f32))> {
-    let (dx, dy) = (q.0 - p.0, q.1 - p.1);
-    let (mut t0, mut t1) = (0.0f32, 1.0f32);
-    for (den, num) in [(-dx, p.0 - rect.x), (dx, rect.right() - p.0), (-dy, p.1 - rect.y), (dy, rect.bottom() - p.1)] {
-        if den == 0.0 {
-            if num < 0.0 {
-                return None;
+/// The bounding box of a path's points (control points included); `None` for no points.
+fn seg_box(segs: &[PathSeg]) -> Option<Rect> {
+    let mut pts = segs.iter().flat_map(|s| match *s {
+        PathSeg::Move(x, y) | PathSeg::Line(x, y) => vec![(x, y)],
+        PathSeg::Cubic(a, b, c, d, e, f) => vec![(a, b), (c, d), (e, f)],
+        PathSeg::Close => vec![],
+    });
+    let (x0, y0) = pts.next()?;
+    let (mut lo, mut hi) = ((x0, y0), (x0, y0));
+    for (x, y) in pts {
+        lo = (lo.0.min(x), lo.1.min(y));
+        hi = (hi.0.max(x), hi.1.max(y));
+    }
+    Some(Rect { x: lo.0, y: lo.1, w: hi.0 - lo.0, h: hi.1 - lo.1 })
+}
+
+/// A see-through bubble's outline, points (1 px at 96 dpi).
+const BUBBLE_EDGE: f32 = 0.75;
+
+/// Bubble series: a circle at each point, its area in proportion to the point's size; the
+/// biggest bubble's diameter a quarter of the plot's shorter side (the default scale).
+fn bubbles(out: &mut Vec<GraphicItem>, c: &Chart, g: &Frame, labels: &mut Vec<DataLabel>) {
+    let biggest = c.series.iter().flat_map(|s| s.sizes.iter().flatten()).copied().filter(|v| v.is_finite() && *v > 0.0).fold(0.0f64, f64::max);
+    if biggest <= 0.0 {
+        return;
+    }
+    let rmax = 0.125 * g.plot.w.min(g.plot.h);
+    for (j, s) in c.series.iter().enumerate().filter(|(_, s)| !s.hidden) {
+        for (i, (x, y)) in s.xs.iter().zip(&s.values).enumerate() {
+            let (Some(x), Some(y)) = (x, y) else { continue };
+            let Some(size) = s.sizes.get(i).copied().flatten().filter(|v| v.is_finite() && *v > 0.0) else { continue };
+            let r = rmax * (size / biggest).sqrt() as f32;
+            let (px, py) = (g.scat_x(*x), g.val(*y));
+            let colour = c.point_colour(j, i);
+            if s.fill_alpha < 1.0 {
+                // See-through: the fill at its opacity (an even gradient carries it, the plain
+                // fill is the colour over white), its outline solid, so overlaps show.
+                use craft_wordmodel::graphic::{GradientStop, LinearGradient};
+                let stop = |offset| GradientStop { offset, color: colour, alpha: s.fill_alpha.max(0.0) };
+                let gradient = LinearGradient { from: [px, py - r], to: [px, py + r], stops: vec![stop(0.0), stop(1.0)], radial: false };
+                out.push(GraphicItem::Path {
+                    segs: circle_segs(px, py, r),
+                    fill: Some(tint(colour, s.fill_alpha)),
+                    stroke: Some(colour),
+                    stroke_width: BUBBLE_EDGE,
+                    gradient: Some(gradient),
+                });
+            } else {
+                out.push(GraphicItem::Shape {
+                    rect: [px - r, py - r, 2.0 * r, 2.0 * r],
+                    kind: ShapeKind::Ellipse,
+                    fill: Some(colour),
+                    stroke: None,
+                    stroke_width: 0.0,
+                    alpha: 1.0,
+                });
             }
-            continue;
-        }
-        let t = num / den;
-        if den < 0.0 {
-            t0 = t0.max(t);
-        } else {
-            t1 = t1.min(t);
+            if let Some(text) = label_of(s, i) {
+                // Inside the bubble when it fits, white or dark by what shows there (the fill at its
+                // opacity over white); else above it.
+                let (w, h) = label_size(&text, c.data_fs());
+                if w <= 2.0 * r && h <= 2.0 * r {
+                    let shown = if s.fill_alpha < 1.0 { tint(colour, s.fill_alpha) } else { colour };
+                    let rect = Rect { x: px - w / 2.0, y: py - h / 2.0, w, h };
+                    labels.push(DataLabel::Placed { rect, text, color: on_fill(shown, c.label_dark()), align: TextAlign::Center });
+                } else {
+                    labels.push(DataLabel::Point { x: px, y: py, text, cat: i, pos: s.label_pos, series: None });
+                }
+            }
         }
     }
-    (t0 <= t1).then_some(((p.0 + t0 * dx, p.1 + t0 * dy), (p.0 + t1 * dx, p.1 + t1 * dy)))
-}
-
-/// A filled polygon.
-fn fill_poly(out: &mut Vec<GraphicItem>, pts: &[(f32, f32)], color: Rgb) {
-    let mut segs: Vec<PathSeg> = pts.iter().enumerate().map(|(k, &(x, y))| if k == 0 { PathSeg::Move(x, y) } else { PathSeg::Line(x, y) }).collect();
-    segs.push(PathSeg::Close);
-    fill(out, segs, color);
 }

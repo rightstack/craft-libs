@@ -199,6 +199,11 @@ pub struct Float {
     /// the turned object overhang it (see [`Float::line_pad`]). Cleared by [`Float::set_spin`].
     #[serde(skip_serializing_if = "is_false")]
     pub bare_turn: bool,
+    /// Locked in place: can't be moved, resized, turned, cropped, restacked or rewrapped, though its content and look can still be
+    /// edited (DrawingML `noMove` and `noResize` locks: `a:graphicFrameLocks`, `a:picLocks`,
+    /// `a:spLocks`).
+    #[serde(skip_serializing_if = "is_false")]
+    pub locked: bool,
 }
 
 /// Longest alternative text kept (characters): hostile files and commands are capped.
