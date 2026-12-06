@@ -5,6 +5,14 @@
 //! start key, PBKDF2 with HMAC-SHA-1 and a salt of its own for each file, a SHA-256 checksum of
 //! the first 1024 bytes of each deflated file.
 //!
+//! Read too: LibreOffice's newer scheme (24.2 and later, saving ODF 1.4 extended, its default),
+//! AES-256-GCM with an Argon2id key. LibreOffice puts the whole package, deflated, in one
+//! encrypted stream, `encrypted-package`, next to the `mimetype` and a manifest that describes only
+//! it ("wholesome" encryption): decrypted and inflated, it is the plain package. The 12-byte
+//! initialisation vector is in the manifest and again at the start of the stream, and the 16-byte
+//! GCM tag ends it; the tag stands in for the checksum, so a wrong password fails it. The Argon2id
+//! input is the start key (SHA-256 of the password), as for PBKDF2.
+//!
 //! Blowfish (the old default, §3.4.2) isn't supported: such files say so.
 //!
 //! [`decrypt`] gives a plain package, which a reader opens as any other; [`encrypt`] takes a
@@ -48,7 +56,15 @@ impl std::fmt::Display for CryptError {
 }
 
 const AES256_CBC: &str = "http://www.w3.org/2001/04/xmlenc#aes256-cbc";
+const AES256_GCM: &str = "http://www.w3.org/2009/xmlenc11#aes256-gcm";
 const SHA256: &str = "http://www.w3.org/2000/09/xmldsig#sha256";
+/// The SHA-256 name ODF 1.4 and LibreOffice's newer packages use.
+const SHA256_XMLENC: &str = "http://www.w3.org/2001/04/xmlenc#sha256";
+/// Argon2id, as LibreOffice names it (its extension) and as ODF will.
+const ARGON2ID_LO: &str = "urn:org:documentfoundation:names:experimental:office:manifest:argon2id";
+const ARGON2ID: &str = "urn:oasis:names:tc:opendocument:xmlns:manifest:1.5#argon2id";
+/// The stream that holds a whole encrypted package (LibreOffice's "wholesome" encryption).
+const ENCRYPTED_PACKAGE: &str = "encrypted-package";
 const SHA256_1K: &str = "urn:oasis:names:tc:opendocument:xmlns:manifest:1.0#sha256-1k";
 /// PBKDF2 iterations written (LibreOffice's), and most read (a hostile count would hang).
 const ITERATIONS: u32 = 100_000;
@@ -60,14 +76,44 @@ const MAX_FILES: usize = 10_000;
 /// files at the per-file cap can't add up to a hang.
 const MAX_WORK: u64 = 200_000_000;
 
-/// `p`'s key derivation added to `spent`, an error once the package's work passes [`MAX_WORK`].
-fn charge(spent: &mut u64, p: &Params) -> Result<(), CryptError> {
+/// Argon2id costs read: LibreOffice writes 3 passes over 64 MiB in 4 lanes. Its own reader allows
+/// 512 MiB; the cap here is lower, the engine running in a browser's 32-bit memory.
+const MAX_ARGON2_MEMORY_KIB: u32 = 256 * 1024;
+const MAX_ARGON2_PASSES: u32 = 32;
+const MAX_ARGON2_LANES: u32 = 32;
+/// Most Argon2id work (memory in KiB times passes) for a whole package: about five of
+/// LibreOffice's (64 MiB times 3), so a hostile file can't ask for minutes of hashing.
+const MAX_ARGON2_WORK: u64 = 1024 * 1024;
+
+/// Key derivation work spent on a package so far.
+#[derive(Default)]
+struct Work {
+    /// PBKDF2 iterations times the key's 20-byte blocks.
+    pbkdf2: u64,
+    /// Argon2id memory in KiB times passes.
+    argon2: u64,
+}
+
+/// `p`'s key derivation added to `spent`, an error once the package's work passes [`MAX_WORK`]
+/// (PBKDF2) or [`MAX_ARGON2_WORK`] (Argon2id).
+fn charge(spent: &mut Work, p: &Params) -> Result<(), CryptError> {
+    let too_long = || CryptError::Unsupported("the package's key derivations would take too long".into());
+    if is_argon2(&p.derivation) {
+        let a = p.argon2.unwrap_or_default();
+        let work = u64::from(a.memory_kib.min(MAX_ARGON2_MEMORY_KIB)) * u64::from(a.iterations.min(MAX_ARGON2_PASSES));
+        spent.argon2 = spent.argon2.saturating_add(work);
+        return if spent.argon2 > MAX_ARGON2_WORK { Err(too_long()) } else { Ok(()) };
+    }
     let blocks = p.key_size.unwrap_or(16).clamp(16, 32).div_ceil(20) as u64;
-    *spent = spent.saturating_add(u64::from(p.iterations.min(MAX_ITERATIONS)).saturating_mul(blocks));
-    if *spent > MAX_WORK {
-        return Err(CryptError::Unsupported("the package's key derivations would take too long".into()));
+    spent.pbkdf2 = spent.pbkdf2.saturating_add(u64::from(p.iterations.min(MAX_ITERATIONS)).saturating_mul(blocks));
+    if spent.pbkdf2 > MAX_WORK {
+        return Err(too_long());
     }
     Ok(())
+}
+
+fn is_argon2(derivation: &str) -> bool {
+    derivation == ARGON2ID_LO || derivation == ARGON2ID || derivation.ends_with("#argon2id")
 }
 
 /// Each encrypted file's parameters and declared size, by path, from a manifest.
@@ -109,7 +155,7 @@ pub fn is_encrypted(bytes: &[u8]) -> bool {
 /// The start key: the password's UTF-8 digest (§4.16.6), `size` bytes of it.
 fn start_key(name: &str, size: Option<usize>, password: &str) -> Result<Zeroizing<Vec<u8>>, CryptError> {
     let mut k = match name {
-        SHA256 | "SHA256" => sha2::Sha256::digest(password.as_bytes()).to_vec(),
+        SHA256 | SHA256_XMLENC | "SHA256" => sha2::Sha256::digest(password.as_bytes()).to_vec(),
         "SHA1" | "http://www.w3.org/2000/09/xmldsig#sha1" => sha1::Sha1::digest(password.as_bytes()).to_vec(),
         other => return Err(CryptError::Unsupported(format!("a start key made with {other} isn't supported"))),
     };
@@ -143,9 +189,33 @@ fn pbkdf2(password: &[u8], salt: &[u8], iterations: u32, len: usize) -> Result<Z
     Ok(out)
 }
 
+/// Argon2id (RFC 9106, version 1.3, no secret or associated data), as LibreOffice derives a
+/// key: `len` bytes from the start key and salt, with the manifest's costs.
+fn argon2id(start: &[u8], salt: &[u8], cost: Option<crate::Argon2>, len: usize) -> Result<Zeroizing<Vec<u8>>, CryptError> {
+    let out_of_range = || CryptError::Unsupported("the key derivation's Argon2id costs are out of range".into());
+    let a = cost.ok_or_else(out_of_range)?;
+    if !(1..=MAX_ARGON2_PASSES).contains(&a.iterations)
+        || !(1..=MAX_ARGON2_LANES).contains(&a.lanes)
+        || a.memory_kib < 8 * a.lanes
+        || a.memory_kib > MAX_ARGON2_MEMORY_KIB
+    {
+        return Err(out_of_range());
+    }
+    let params = argon2::Params::new(a.memory_kib, a.iterations, a.lanes, Some(len)).map_err(|_| out_of_range())?;
+    let mut out = Zeroizing::new(vec![0u8; len]);
+    argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
+        .hash_password_into(start, salt, &mut out)
+        .map_err(|e| CryptError::Unsupported(format!("the key couldn't be derived ({e})")))?;
+    Ok(out)
+}
+
 /// The key for a file with parameters `p`.
 fn file_key(p: &Params, password: &str) -> Result<Zeroizing<Vec<u8>>, CryptError> {
     let start = start_key(&p.start_key, p.start_key_size, password)?;
+    if is_argon2(&p.derivation) {
+        // AES-256 whatever the manifest says the key's size is.
+        return argon2id(&start, &p.salt, p.argon2, 32);
+    }
     if !(p.derivation == "PBKDF2" || p.derivation.ends_with("#pbkdf2")) {
         return Err(CryptError::Unsupported(format!("key derivation {:?} isn't supported", p.derivation)));
     }
@@ -192,8 +262,28 @@ fn checksum(kind: &str, deflated: &[u8]) -> Result<Vec<u8>, CryptError> {
     }
 }
 
+/// AES-256-GCM as W3C XML Encryption 1.1 lays it out (§5.2.4): `data` is the 12-byte
+/// initialisation vector (the manifest's again), the ciphertext, then the 16-byte tag. A tag that
+/// doesn't match is a wrong password.
+fn gcm(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Zeroizing<Vec<u8>>, CryptError> {
+    use aes_gcm::aead::{Aead, KeyInit as _};
+    let cipher = aes_gcm::Aes256Gcm::new_from_slice(key).map_err(|_| CryptError::Unsupported("the key isn't 256 bits".into()))?;
+    let nonce: [u8; 12] = iv.try_into().map_err(|_| CryptError::Unsupported("the initialisation vector isn't 12 bytes".into()))?;
+    let sealed = data
+        .strip_prefix(nonce.as_slice())
+        .ok_or_else(|| CryptError::Unsupported("the encrypted data doesn't start with its initialisation vector".into()))?;
+    cipher.decrypt(&nonce.into(), sealed).map(Zeroizing::new).map_err(|_| CryptError::WrongPassword)
+}
+
 /// One encrypted file decrypted and inflated.
 fn decrypt_file(data: &[u8], p: &Params, size: Option<usize>, password: &str) -> Result<Vec<u8>, CryptError> {
+    let limit = size.unwrap_or(MAX_ENTRY as usize).min(MAX_ENTRY as usize);
+    if p.algorithm == AES256_GCM {
+        let key = file_key(p, password)?;
+        let deflated = gcm(&key, &p.iv, data)?;
+        // The tag vouched for the bytes: what doesn't inflate is damage, not a wrong password.
+        return inflate(&deflated, limit).ok_or_else(|| CryptError::Unsupported("the decrypted file is damaged or too large".into()));
+    }
     if p.algorithm != AES256_CBC {
         let what = if p.algorithm.to_ascii_lowercase().contains("blowfish") { "Blowfish".to_string() } else { format!("{:?}", p.algorithm) };
         return Err(CryptError::Unsupported(format!("this file is encrypted with {what}, which isn't supported")));
@@ -206,7 +296,6 @@ fn decrypt_file(data: &[u8], p: &Params, size: Option<usize>, password: &str) ->
     if !p.checksum.is_empty() && checksum(&p.checksum_type, deflated)? != p.checksum {
         return Err(CryptError::WrongPassword);
     }
-    let limit = size.unwrap_or(MAX_ENTRY as usize).min(MAX_ENTRY as usize);
     inflate(deflated, limit).ok_or(CryptError::WrongPassword)
 }
 
@@ -244,9 +333,19 @@ pub fn decrypt(bytes: &[u8], password: &str) -> Result<Vec<u8>, CryptError> {
     let mut z = open_zip(bytes)?;
     let manifest = read_entry(&mut z, MANIFEST_PATH).unwrap_or_default();
     let encrypted = read_manifest(&manifest);
+    // The whole package in one stream: decrypted, it is the plain package.
+    if let Some((_, p, size)) = encrypted.iter().find(|(path, ..)| path == ENCRYPTED_PACKAGE) {
+        let data = z
+            .read(ENCRYPTED_PACKAGE, MAX_ENTRY)
+            .map_err(broken)?
+            .ok_or_else(|| CryptError::Unsupported("the encrypted package is missing".into()))?;
+        let plain = decrypt_file(&data, p, *size, password)?;
+        open_zip(&plain).map_err(|_| CryptError::Unsupported("the decrypted package isn't a valid package".into()))?;
+        return Ok(plain);
+    }
     let mut w = craft_zip::Writer::new();
     let mut checked = false;
-    let mut work = 0u64;
+    let mut work = Work::default();
     for name in files_of(&z).into_iter().take(MAX_FILES) {
         // A file past the limit is refused, not cut short.
         let Some(data) = z.read(&name, MAX_ENTRY).map_err(broken)? else { continue };
@@ -392,13 +491,13 @@ mod work_tests {
     #[test]
     fn a_packages_key_derivations_share_one_budget() {
         let ours = Params { iterations: ITERATIONS, key_size: Some(32), ..Default::default() };
-        let mut spent = 0;
+        let mut spent = Work::default();
         for _ in 0..1000 {
             assert!(charge(&mut spent, &ours).is_ok());
         }
         assert!(charge(&mut spent, &ours).is_err());
         let hostile = Params { iterations: MAX_ITERATIONS, key_size: Some(16), ..Default::default() };
-        let mut spent = 0;
+        let mut spent = Work::default();
         let ok = (0..30).take_while(|_| charge(&mut spent, &hostile).is_ok()).count();
         assert_eq!(ok, 20);
     }

@@ -1,6 +1,7 @@
 //! Styles and data styles read from element trees. Every document here is written in this file
 //! in the shape office suites write; none comes from another application.
 
+mod crypt;
 mod number;
 mod style;
 

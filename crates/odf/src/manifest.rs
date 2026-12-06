@@ -13,6 +13,8 @@ use crate::Error;
 pub const MANIFEST_PATH: &str = "META-INF/manifest.xml";
 /// The manifest's XML namespace.
 pub const MANIFEST_NS: &str = "urn:oasis:names:tc:opendocument:xmlns:manifest:1.0";
+/// LibreOffice's extension namespace (its Argon2id costs are in it).
+const LOEXT_NS: &str = "urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0";
 
 /// Most file entries read from a manifest (as many as a package may hold by default).
 pub const MAX_ENTRIES: usize = 20_000;
@@ -40,6 +42,19 @@ pub struct Encryption {
     pub salt: Vec<u8>,
     /// The derived key's `manifest:key-size`.
     pub key_size: Option<usize>,
+    /// Argon2id's costs, when the key derivation is Argon2id.
+    pub argon2: Option<Argon2>,
+}
+
+/// Argon2id's costs (`manifest:argon2-*` in ODF, `loext:argon2-*` as LibreOffice writes them).
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Argon2 {
+    /// Passes over the memory (`argon2-iterations`).
+    pub iterations: u32,
+    /// Memory in KiB (`argon2-memory`).
+    pub memory_kib: u32,
+    /// Lanes (`argon2-lanes`).
+    pub lanes: u32,
 }
 
 /// One `manifest:file-entry`.
@@ -71,7 +86,7 @@ impl Manifest {
     /// can't be read is left out: damaged XML gives the entries before the damage, and entries
     /// past `MAX_ENTRIES` are dropped.
     pub fn parse(xml: &[u8]) -> Manifest {
-        let canonical = Canonical::new(&[("manifest", MANIFEST_NS)]);
+        let canonical = Canonical::new(&[("manifest", MANIFEST_NS), ("loext", LOEXT_NS)]);
         let (root, _) = Options::canonical(&canonical).parse_streaming_partial(xml, &[], |_| Ok::<(), craft_xml::Error>(()));
         let Some(root) = root.filter(|r| named(r, "manifest")) else { return Manifest::default() };
         let entries = root.elements().filter(|e| named(e, "file-entry")).take(MAX_ENTRIES).filter_map(file_entry).collect();
@@ -85,7 +100,7 @@ impl Manifest {
     /// that refuses a damaged package rather than open what it can.
     pub fn parse_strict(xml: &[u8]) -> Result<Manifest, Error> {
         let bad = |why: String| Error::Manifest(why);
-        let canonical = Canonical::new(&[("manifest", MANIFEST_NS)]);
+        let canonical = Canonical::new(&[("manifest", MANIFEST_NS), ("loext", LOEXT_NS)]);
         let opts = Options { doctype: Doctype::Reject, ..Options::canonical(&canonical).strict() };
         let root = opts.parse(xml).map_err(|e| bad(e.to_string()))?;
         if root.name != "manifest:manifest" {
@@ -152,7 +167,7 @@ fn encryption_xml(o: &mut String, c: &Encryption) {
     let size = |s: Option<usize>| s.map(|s| format!(" manifest:key-size=\"{s}\"")).unwrap_or_default();
     let _ = write!(
         o,
-        "<manifest:encryption-data manifest:checksum-type=\"{}\" manifest:checksum=\"{}\"><manifest:algorithm manifest:algorithm-name=\"{}\" manifest:initialisation-vector=\"{}\"/><manifest:start-key-generation manifest:start-key-generation-name=\"{}\"{}/><manifest:key-derivation manifest:key-derivation-name=\"{}\" manifest:iteration-count=\"{}\" manifest:salt=\"{}\"{}/></manifest:encryption-data>",
+        "<manifest:encryption-data manifest:checksum-type=\"{}\" manifest:checksum=\"{}\"><manifest:algorithm manifest:algorithm-name=\"{}\" manifest:initialisation-vector=\"{}\"/><manifest:start-key-generation manifest:start-key-generation-name=\"{}\"{}/><manifest:key-derivation manifest:key-derivation-name=\"{}\"{} manifest:salt=\"{}\"{}/></manifest:encryption-data>",
         esc_attr(&c.checksum_type),
         STANDARD.encode(&c.checksum),
         esc_attr(&c.algorithm),
@@ -160,7 +175,13 @@ fn encryption_xml(o: &mut String, c: &Encryption) {
         esc_attr(&c.start_key),
         size(c.start_key_size),
         esc_attr(&c.derivation),
-        c.iterations,
+        match c.argon2 {
+            Some(a) => format!(
+                " manifest:argon2-iterations=\"{}\" manifest:argon2-memory=\"{}\" manifest:argon2-lanes=\"{}\"",
+                a.iterations, a.memory_kib, a.lanes
+            ),
+            None => format!(" manifest:iteration-count=\"{}\"", c.iterations),
+        },
         STANDARD.encode(&c.salt),
         size(c.key_size)
     );
@@ -205,6 +226,10 @@ fn file_entry(e: &El) -> Option<FileEntry> {
             c.iterations = num(k, "iteration-count").unwrap_or(1024);
             c.salt = b64(k, "salt");
             c.key_size = num(k, "key-size");
+            let cost = |name: &str| num::<u32>(k, name).or_else(|| k.attr(&format!("loext:{name}")).and_then(|s| s.trim().parse().ok()));
+            if let (Some(iterations), Some(memory_kib), Some(lanes)) = (cost("argon2-iterations"), cost("argon2-memory"), cost("argon2-lanes")) {
+                c.argon2 = Some(Argon2 { iterations, memory_kib, lanes });
+            }
         }
         c
     });
